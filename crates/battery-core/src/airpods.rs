@@ -184,6 +184,15 @@ impl CachedComponent {
         }
         AirPodsPart::default()
     }
+
+    fn carry_over_from(&mut self, prev: &Self, now_ms: u64, ttl_ms: u64) {
+        if self.percent.is_none()
+            && prev.percent.is_some()
+            && now_ms.saturating_sub(prev.updated_ms) <= ttl_ms
+        {
+            *self = prev.clone();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +269,29 @@ impl AirPodsTracker {
             .retain(|_, c| now_ms.saturating_sub(c.last_packet_ms) <= CASE_EXPIRE_MS);
 
         changed
+    }
+
+    /// Проверяет, получен ли свежий BLE-пакет (не старше `max_age_ms`) для каждого подключённого устройства.
+    /// Если подключённых AirPods нет, сразу возвращает `true`.
+    pub fn has_fresh_ble_for_all(
+        &mut self,
+        paired: &[PairedAirPods],
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> bool {
+        let total = paired.len();
+        for dev in paired {
+            if !dev.connected {
+                continue;
+            }
+            let Some(cand) = self.select_candidate(&dev.key_id, total, now_ms) else {
+                return false;
+            };
+            if now_ms.saturating_sub(cand.last_packet_ms) > max_age_ms {
+                return false;
+            }
+        }
+        true
     }
 
     /// Формирует актуальные снимки `DeviceSnapshot` для подключённых AirPods.
@@ -390,10 +422,9 @@ impl AirPodsTracker {
         }
 
         if active.len() == 1 && total_paired_count <= 1 {
-            let chosen = active[0].clone();
-            self.preferred_ble_by_device
-                .insert(key_id.to_string(), chosen.ble_addr);
-            return Some(chosen);
+            let chosen_addr = active[0].ble_addr;
+            self.promote_candidate_for_device(key_id, chosen_addr, now_ms);
+            return self.candidates.get(&chosen_addr).cloned();
         }
 
         if let Some(&preferred_addr) = self.preferred_ble_by_device.get(key_id) {
@@ -418,10 +449,29 @@ impl AirPodsTracker {
             }
         }
 
-        let chosen = best.clone();
-        self.preferred_ble_by_device
-            .insert(key_id.to_string(), chosen.ble_addr);
-        Some(chosen)
+        let chosen_addr = best.ble_addr;
+        self.promote_candidate_for_device(key_id, chosen_addr, now_ms);
+        self.candidates.get(&chosen_addr).cloned()
+    }
+
+    /// При смене случайного BLE RPA-адреса переносит неистёкший кэш кейса (и наушников) со старого адреса.
+    fn promote_candidate_for_device(&mut self, key_id: &str, new_addr: u64, now_ms: u64) {
+        let old_addr = self.preferred_ble_by_device.insert(key_id.to_string(), new_addr);
+        let Some(prev_addr) = old_addr.filter(|&a| a != new_addr) else {
+            return;
+        };
+        let Some(prev) = self.candidates.get(&prev_addr).cloned() else {
+            return;
+        };
+        let Some(curr) = self.candidates.get_mut(&new_addr) else {
+            return;
+        };
+        if curr.model_id != prev.model_id {
+            return;
+        }
+        curr.case.carry_over_from(&prev.case, now_ms, CASE_EXPIRE_MS);
+        curr.left.carry_over_from(&prev.left, now_ms, BUD_EXPIRE_MS);
+        curr.right.carry_over_from(&prev.right, now_ms, BUD_EXPIRE_MS);
     }
 }
 
@@ -565,5 +615,59 @@ mod tests {
         let case = &snaps[0].airpods.as_ref().unwrap().case;
         assert_eq!(case.percent, Some(70));
         assert!(case.charging);
+    }
+
+    #[test]
+    fn rpa_rotation_preserves_cached_case_percent() {
+        let mut tracker = AirPodsTracker::new();
+        let paired = vec![PairedAirPods {
+            key_id: "F8D3F09EEF3E".to_string(),
+            display_name: "AirPods Pro (Я)".to_string(),
+            address: 0xF8D3F09EEF3E,
+            connected: true,
+            hfp_percent: None,
+        }];
+
+        // t = 1s: кейс был открыт, заряд кейса 80%, левый 60%
+        let pkt_open = sample_packet(0x2027, true, 6, 0x0F, 8, 0);
+        assert!(tracker.ingest_advertisement(0x1111_0000_0001, -55, &pkt_open, 1_000));
+        let snap1 = tracker.snapshots(&paired, 1_500);
+        assert_eq!(snap1[0].airpods.as_ref().unwrap().case.percent, Some(80));
+
+        // t = 15 минут: сменился BLE RPA-адрес, а закрытый кейс уже передаёт 0x0F (неизвестно)
+        let pkt_rotated = sample_packet(0x2027, true, 5, 0x0F, 0x0F, 0);
+        assert!(tracker.ingest_advertisement(0x2222_0000_0002, -52, &pkt_rotated, 900_000));
+        let snap2 = tracker.snapshots(&paired, 900_500);
+        let details = snap2[0].airpods.as_ref().unwrap();
+        assert_eq!(details.left.percent, Some(50));
+        assert_eq!(details.case.percent, Some(80));
+        assert_eq!(details.case.last_seen_secs, 899);
+    }
+
+    #[test]
+    fn has_fresh_ble_checks_connected_devices() {
+        let mut tracker = AirPodsTracker::new();
+        let disconnected = vec![PairedAirPods {
+            key_id: "AA".to_string(),
+            display_name: "AirPods".to_string(),
+            address: 0xAA,
+            connected: false,
+            hfp_percent: None,
+        }];
+        assert!(tracker.has_fresh_ble_for_all(&disconnected, 1_000, 5_000));
+
+        let connected = vec![PairedAirPods {
+            key_id: "AA".to_string(),
+            display_name: "AirPods".to_string(),
+            address: 0xAA,
+            connected: true,
+            hfp_percent: None,
+        }];
+        assert!(!tracker.has_fresh_ble_for_all(&connected, 1_000, 5_000));
+
+        let pkt = sample_packet(0x2027, false, 4, 0x0F, 0x0F, 0);
+        tracker.ingest_advertisement(0x9999, -50, &pkt, 1_100);
+        assert!(tracker.has_fresh_ble_for_all(&connected, 2_000, 5_000));
+        assert!(!tracker.has_fresh_ble_for_all(&connected, 10_000, 5_000));
     }
 }

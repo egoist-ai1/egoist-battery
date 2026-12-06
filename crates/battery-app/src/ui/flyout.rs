@@ -14,6 +14,7 @@ use battery_core::{
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -31,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST,
     IDC_ARROW, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
@@ -69,6 +70,8 @@ struct FlyoutState {
     autostart_on: bool,
     dpi: u32,
     hover_idx: Option<usize>,
+    scroll_y: f32,
+    max_scroll_y: f32,
     zones: Vec<HitZone>,
     last_closed_at: Option<Instant>,
     pending_actions: Vec<FlyoutAction>,
@@ -88,16 +91,18 @@ impl FlyoutWindow {
     ) -> windows::core::Result<Self> {
         let hinst = unsafe { GetModuleHandleW(None)? };
         let class_name = w!("EgoistBattery_Flyout");
-
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: hinst.into(),
-            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        unsafe { RegisterClassExW(&wc) };
+        static REGISTERED: AtomicBool = AtomicBool::new(false);
+        if !REGISTERED.swap(true, Ordering::SeqCst) {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            unsafe { RegisterClassExW(&wc) };
+        }
 
         let mut state = Box::new(RefCell::new(FlyoutState {
             d2d,
@@ -108,6 +113,8 @@ impl FlyoutWindow {
             autostart_on: false,
             dpi: dpi.max(96),
             hover_idx: None,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
             zones: Vec::new(),
             last_closed_at: None,
             pending_actions: Vec::new(),
@@ -160,7 +167,10 @@ impl FlyoutWindow {
             st.autostart_on = autostart_on;
             st.dpi = dpi.max(96);
             st.hover_idx = None;
-            calc_flyout_size(&st)
+            st.scroll_y = 0.0;
+            let (w, h, content_h, body_h) = calc_flyout_layout(&st.devices, st.dpi);
+            st.max_scroll_y = (content_h - body_h).max(0.0);
+            (w, h)
         };
 
         let work = monitor_work_area(anchor);
@@ -199,6 +209,9 @@ impl FlyoutWindow {
             st.devices = devices.to_vec();
             st.config = config.clone();
             st.autostart_on = autostart_on;
+            let (_, _, content_h, body_h) = calc_flyout_layout(&st.devices, st.dpi);
+            st.max_scroll_y = (content_h - body_h).max(0.0);
+            st.scroll_y = st.scroll_y.clamp(0.0, st.max_scroll_y);
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -237,29 +250,39 @@ fn row_height(d: &DeviceSnapshot, dpi: u32) -> f32 {
     }
 }
 
-fn calc_flyout_size(st: &FlyoutState) -> (i32, i32) {
-    let dpi = st.dpi;
+fn calc_content_height(devices: &[DeviceSnapshot], dpi: u32) -> f32 {
+    if devices.is_empty() {
+        return px(54.0, dpi);
+    }
+    let gap = px(12.0, dpi);
+    let mut sum = 0.0;
+    for (i, d) in devices.iter().enumerate() {
+        sum += row_height(d, dpi);
+        if i + 1 < devices.len() {
+            sum += gap;
+        }
+    }
+    sum
+}
+
+/// Возвращает `(ширина_px, высота_px, высота_контента, высота_видимого_списка)`.
+fn calc_flyout_layout(devices: &[DeviceSnapshot], dpi: u32) -> (i32, i32, f32, f32) {
     let width = px(296.0, dpi);
     let pad_y = px(12.0, dpi);
-    let header_h = px(28.0, dpi);
-    let footer_h = px(32.0, dpi);
-    let gap = px(12.0, dpi);
+    let header_h = px(26.0, dpi);
+    let footer_h = px(28.0, dpi);
 
-    let body_h = if st.devices.is_empty() {
-        px(54.0, dpi)
-    } else {
-        let mut sum = 0.0;
-        for (i, d) in st.devices.iter().enumerate() {
-            sum += row_height(d, dpi);
-            if i + 1 < st.devices.len() {
-                sum += gap;
-            }
-        }
-        sum.min(px(620.0, dpi))
-    };
+    let content_h = calc_content_height(devices, dpi);
+    let body_h = content_h.min(px(360.0, dpi));
 
-    let total_h = pad_y + header_h + px(10.0, dpi) + body_h + px(12.0, dpi) + footer_h + pad_y;
-    (width.round() as i32, total_h.round() as i32)
+    let total_h = pad_y
+        + header_h
+        + px(12.0, dpi)
+        + body_h
+        + px(13.0, dpi)
+        + footer_h
+        + pad_y;
+    (width.round() as i32, total_h.round() as i32, content_h, body_h)
 }
 
 fn contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -382,11 +405,27 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
             DIVIDER,
         );
 
-        // Список устройств без двойных карточек
-        let mut y = head_div_y + px(8.0, dpi);
+        // Список устройств без двойных карточек (с поддержкой прокрутки колесом мыши)
+        let body_top = head_div_y + px(8.0, dpi);
         let gap = px(12.0, dpi);
         let footer_btn_h = px(28.0, dpi);
         let footer_div_y = (h as f32 - pad_y - footer_btn_h - px(7.0, dpi)).round();
+        let body_bottom = (footer_div_y - px(6.0, dpi)).max(body_top + 1.0);
+        let body_h = body_bottom - body_top;
+        let content_h = calc_content_height(&st.devices, dpi);
+        let max_scroll = (content_h - body_h).max(0.0);
+        st.max_scroll_y = max_scroll;
+        st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
+
+        let body_clip = D2D_RECT_F {
+            left: 0.0,
+            top: body_top,
+            right: w as f32,
+            bottom: body_bottom,
+        };
+        surf.push_clip(body_clip);
+
+        let mut y = body_top - st.scroll_y;
 
         if st.devices.is_empty() {
             if let Some(ref fnm) = fmt_name {
@@ -418,39 +457,57 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
         } else {
             for (i, d) in st.devices.iter().enumerate() {
                 let rh = row_height(d, dpi);
-                if y + rh > footer_div_y - px(4.0, dpi) {
+                if y + rh < body_top {
+                    y += rh + gap;
+                    continue;
+                }
+                if y > body_bottom {
                     break;
                 }
                 if i > 0 {
                     let div_y = (y - gap * 0.5).round();
-                    surf.fill_rect(
-                        D2D_RECT_F {
-                            left: pad_x,
-                            top: div_y,
-                            right: w as f32 - pad_x,
-                            bottom: div_y + 1.0,
-                        },
-                        DIVIDER,
-                    );
+                    if div_y >= body_top && div_y <= body_bottom {
+                        surf.fill_rect(
+                            D2D_RECT_F {
+                                left: pad_x,
+                                top: div_y,
+                                right: w as f32 - pad_x,
+                                bottom: div_y + 1.0,
+                            },
+                            DIVIDER,
+                        );
+                    }
                 }
 
                 let is_hidden = st.config.hidden_keys.contains(&d.key);
                 let tone = tone_for_device(d, st.config.low_battery_threshold);
                 let accent = tone_color_dark(tone);
 
-                // Кнопка-глаз (1 клик: скрыть/показать на панели)
+                // Кнопка-глаз (1 клик: скрыть/показать на панели; хит-зона обрезана по области списка)
                 let eye_rect = D2D_RECT_F {
                     left: pad_x - px(2.0, dpi),
                     top: y + px(2.0, dpi),
                     right: pad_x + px(22.0, dpi),
                     bottom: y + px(26.0, dpi),
                 };
-                let eye_idx = st.zones.len();
-                st.zones.push(HitZone {
-                    rect: eye_rect,
-                    target: HitTarget::ToggleEye(d.key.clone()),
-                });
-                if st.hover_idx == Some(eye_idx) {
+                let hit_top = eye_rect.top.max(body_top);
+                let hit_bottom = eye_rect.bottom.min(body_bottom);
+                let eye_hovered = if hit_bottom - hit_top >= px(6.0, dpi) {
+                    let eye_idx = st.zones.len();
+                    st.zones.push(HitZone {
+                        rect: D2D_RECT_F {
+                            left: eye_rect.left,
+                            top: hit_top,
+                            right: eye_rect.right,
+                            bottom: hit_bottom,
+                        },
+                        target: HitTarget::ToggleEye(d.key.clone()),
+                    });
+                    st.hover_idx == Some(eye_idx)
+                } else {
+                    false
+                };
+                if eye_hovered {
                     surf.fill_rounded_rect(eye_rect, px(6.0, dpi), BG_HOVER);
                 }
 
@@ -460,7 +517,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                     right: eye_rect.right - px(4.0, dpi),
                     bottom: eye_rect.bottom - px(4.0, dpi),
                 };
-                if st.hover_idx == Some(eye_idx) || is_hidden {
+                if eye_hovered || is_hidden {
                     draw_eye(
                         &st.d2d,
                         &surf,
@@ -498,7 +555,8 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                     );
                 }
                 if let Some(ref fp) = fmt_pct {
-                    surf.draw_text(
+                    surf.draw_text_tabular(
+                        &st.d2d,
                         &d.short_percent_text(),
                         fp,
                         D2D_RECT_F {
@@ -626,20 +684,43 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                             bottom: cr_rect.bottom - px(3.0, dpi),
                         };
                         if let Some(ref fv) = fmt_chip_val {
-                            surf.draw_text(&val_txt, fv, val_rect, val_col);
-                        }
-                        if part.percent.is_some() && part.charging {
-                            draw_bolt(
-                                &st.d2d,
-                                &surf,
-                                D2D_RECT_F {
-                                    left: cr_rect.right - px(14.0, dpi),
-                                    top: cr_rect.top + px(6.0, dpi),
-                                    right: cr_rect.right - px(6.0, dpi),
-                                    bottom: cr_rect.top + px(14.0, dpi),
-                                },
-                                LIME,
-                            );
+                            if part.percent.is_some() && part.charging {
+                                let (tw, _) = st.d2d.measure_text_tabular(&val_txt, fv);
+                                let bolt_w = px(9.0, dpi);
+                                let bolt_gap = px(2.0, dpi);
+                                let avail_w = (val_rect.right - val_rect.left).max(1.0);
+                                let group_w = (tw + bolt_gap + bolt_w).min(avail_w);
+                                let start_x = val_rect.left + ((avail_w - group_w) * 0.5).max(0.0);
+                                let text_w = (group_w - bolt_gap - bolt_w).max(1.0);
+                                surf.draw_text_tabular(
+                                    &st.d2d,
+                                    &val_txt,
+                                    fv,
+                                    D2D_RECT_F {
+                                        left: start_x,
+                                        top: val_rect.top,
+                                        right: start_x + text_w + 1.0,
+                                        bottom: val_rect.bottom,
+                                    },
+                                    val_col,
+                                );
+                                let cy = (val_rect.top + val_rect.bottom) * 0.5;
+                                let bolt_h = px(10.0, dpi);
+                                let bx = start_x + text_w + bolt_gap;
+                                draw_bolt(
+                                    &st.d2d,
+                                    &surf,
+                                    D2D_RECT_F {
+                                        left: bx,
+                                        top: cy - bolt_h * 0.5,
+                                        right: (bx + bolt_w).min(cr_rect.right - px(2.0, dpi)),
+                                        bottom: cy + bolt_h * 0.5,
+                                    },
+                                    LIME,
+                                );
+                            } else {
+                                surf.draw_text_tabular(&st.d2d, &val_txt, fv, val_rect, val_col);
+                            }
                         }
                     }
                 }
@@ -647,6 +728,24 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                 y += rh + gap;
             }
         }
+
+        if max_scroll > 0.5 {
+            let thumb_h = ((body_h / content_h) * body_h).max(px(20.0, dpi)).min(body_h);
+            let thumb_top = body_top + (st.scroll_y / max_scroll) * (body_h - thumb_h);
+            let sb_x = w as f32 - px(5.0, dpi);
+            surf.fill_rounded_rect(
+                D2D_RECT_F {
+                    left: sb_x,
+                    top: thumb_top,
+                    right: sb_x + px(2.5, dpi),
+                    bottom: thumb_top + thumb_h,
+                },
+                px(1.25, dpi),
+                TEXT_MUTED,
+            );
+        }
+
+        surf.pop_clip();
 
         // Нижняя строка действий (без тяжёлых коробок, с лаймовой точкой активности)
         surf.fill_rect(
@@ -843,6 +942,21 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            if let Some(cell) = ptr.as_ref() {
+                let delta = ((wp.0 >> 16) as i16) as f32;
+                let mut st = cell.borrow_mut();
+                if st.max_scroll_y > 0.5 {
+                    let step = px(36.0, st.dpi);
+                    let next = (st.scroll_y - (delta / 120.0) * step).clamp(0.0, st.max_scroll_y);
+                    if (next - st.scroll_y).abs() > 0.1 {
+                        st.scroll_y = next;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             if let Some(cell) = ptr.as_ref() {
                 let x = (lp.0 & 0xFFFF) as i16 as f32;
@@ -876,5 +990,43 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calc_flyout_layout;
+    use battery_core::model::{BatteryAccuracy, ConnectionKind, DeviceKind, DeviceSnapshot};
+
+    fn dummy_mouse(idx: usize) -> DeviceSnapshot {
+        DeviceSnapshot {
+            key: format!("mouse:{idx}"),
+            name: format!("Mouse {idx}"),
+            kind: DeviceKind::Mouse,
+            connection: ConnectionKind::Wireless24Ghz,
+            percent: Some(80),
+            level_text: None,
+            accuracy: BatteryAccuracy::Exact,
+            charging: false,
+            asleep: false,
+            connected: true,
+            millivolts: None,
+            updated_age_secs: 0,
+            airpods: None,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn flyout_enables_scroll_when_many_devices_exceed_max_height() {
+        let two = vec![dummy_mouse(1), dummy_mouse(2)];
+        let (_, _, content_two, body_two) = calc_flyout_layout(&two, 96);
+        assert!(content_two <= body_two);
+
+        let ten: Vec<DeviceSnapshot> = (0..10).map(dummy_mouse).collect();
+        let (w, h, content_ten, body_ten) = calc_flyout_layout(&ten, 96);
+        assert_eq!(w, 296);
+        assert!(content_ten > body_ten);
+        assert!(h < 500);
     }
 }

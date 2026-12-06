@@ -1,10 +1,14 @@
 //! Прямое чтение BLE GATT Battery Service (`0x180F` / `0x2A19`) с точностью до 1%.
 //!
 //! Опрашивает ТОЛЬКО уже подключённые к Windows устройства Bluetooth LE (не сканирует и не
-//! инициирует подключение). Если в системе нет подключённых BTHLE-устройств, WinRT не вызывается.
+//! инициирует подключение). Проверяет присутствие через узкий интерфейс BLE, троттлит `Uncached`
+//! запросы до 60 с (или по `force_rescan`) и явно закрывает WinRT-сессии (`Close()`).
 
 use crate::hid::{DevInfoSet, PollContext};
 use battery_core::model::{guess_kind_from_name, BatteryAccuracy, ConnectionKind, DeviceSnapshot};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use windows::core::GUID;
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristicUuids, GattCommunicationStatus, GattDeviceService, GattServiceUuids,
 };
@@ -14,41 +18,54 @@ use windows::Devices::Bluetooth::{
 use windows::Devices::Enumeration::DeviceInformation;
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, DIGCF_ALLCLASSES,
-    DIGCF_PRESENT, SP_DEVINFO_DATA,
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    SP_DEVICE_INTERFACE_DATA,
 };
 
+const GUID_BLUETOOTHLE_DEVICE_INTERFACE: GUID =
+    GUID::from_u128(0x781AEE18_7733_4CE4_ADD0_91F41C67B592);
+const UNCACHED_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Кэш интервалов `Uncached`-чтения BLE GATT, чтобы не будить BLE-периферию каждые 15 секунд.
+#[derive(Debug, Default)]
+pub struct BleGattCache {
+    entries: HashMap<String, (u8, Instant)>,
+}
+
+impl BleGattCache {
+    pub fn invalidate(&mut self) {
+        self.entries.clear();
+    }
+}
+
 fn has_present_bthle_node() -> bool {
-    let Ok(di) = (unsafe { SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES | DIGCF_PRESENT) })
-    else {
+    let Ok(di) = (unsafe {
+        SetupDiGetClassDevsW(
+            Some(&GUID_BLUETOOTHLE_DEVICE_INTERFACE),
+            None,
+            None,
+            DIGCF_DEVICEINTERFACE | DIGCF_PRESENT,
+        )
+    }) else {
         return false;
     };
     let _guard = DevInfoSet(di);
-    let mut idx = 0u32;
-    loop {
-        let mut dd = SP_DEVINFO_DATA {
-            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
-            ..Default::default()
-        };
-        if unsafe { SetupDiEnumDeviceInfo(di, idx, &mut dd) }.is_err() {
-            break;
-        }
-        idx += 1;
-        let mut inst_buf = [0u16; 128];
-        if unsafe { SetupDiGetDeviceInstanceIdW(di, &dd, Some(&mut inst_buf), None) }.is_err() {
-            continue;
-        }
-        let len = inst_buf.iter().position(|&c| c == 0).unwrap_or(inst_buf.len());
-        let inst = String::from_utf16_lossy(&inst_buf[..len]);
-        if inst.starts_with("BTHLE\\") || inst.starts_with("BTHLEDEVICE\\") {
-            return true;
-        }
-    }
-    false
+    let mut ifd = SP_DEVICE_INTERFACE_DATA {
+        cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+        ..Default::default()
+    };
+    unsafe { SetupDiEnumDeviceInterfaces(di, None, &GUID_BLUETOOTHLE_DEVICE_INTERFACE, 0, &mut ifd) }
+        .is_ok()
 }
 
 /// Читает точный 1%-уровень заряда через GATT Battery Service (`0x180F` -> `0x2A19`) у подключённых BLE-устройств.
-pub fn poll_ble_gatt(ctx: &mut PollContext, exclude_names: &[String]) {
+pub fn poll_ble_gatt(
+    ctx: &mut PollContext,
+    exclude_names: &[String],
+    exclude_macs: &[u64],
+    cache: &mut BleGattCache,
+    force_rescan: bool,
+) {
     if !has_present_bthle_node() {
         return;
     }
@@ -72,6 +89,7 @@ pub fn poll_ble_gatt(ctx: &mut PollContext, exclude_names: &[String]) {
         return;
     };
 
+    let now = Instant::now();
     let count = infos.Size().unwrap_or(0);
     for i in 0..count {
         let Ok(info) = infos.GetAt(i) else { continue };
@@ -94,11 +112,36 @@ pub fn poll_ble_gatt(ctx: &mut PollContext, exclude_names: &[String]) {
             continue;
         };
 
-        if let Some(pct) = read_battery_level(&dev, svc_uuid, chr_uuid) {
-            let addr = dev.BluetoothAddress().unwrap_or(0);
+        let addr = dev.BluetoothAddress().unwrap_or(0);
+        if addr != 0 && exclude_macs.contains(&addr) {
+            let _ = dev.Close();
+            continue;
+        }
+
+        let key = format!("ble:{addr:012X}");
+        let due_uncached = force_rescan
+            || cache
+                .entries
+                .get(&key)
+                .is_none_or(|(_, at)| now.saturating_duration_since(*at) >= UNCACHED_INTERVAL);
+
+        let pct = if due_uncached {
+            let res = read_battery_level(&dev, svc_uuid, chr_uuid, BluetoothCacheMode::Uncached);
+            if let Some(p) = res {
+                cache.entries.insert(key.clone(), (p, now));
+            }
+            res
+        } else {
+            read_battery_level(&dev, svc_uuid, chr_uuid, BluetoothCacheMode::Cached)
+                .or_else(|| cache.entries.get(&key).map(|(p, _)| *p))
+        };
+
+        let _ = dev.Close();
+
+        if let Some(pct) = pct {
             let kind = guess_kind_from_name(&name);
             ctx.push_unclaimed(DeviceSnapshot {
-                key: format!("ble:{addr:012X}"),
+                key,
                 name,
                 kind,
                 connection: ConnectionKind::BluetoothLe,
@@ -121,9 +164,10 @@ fn read_battery_level(
     dev: &BluetoothLEDevice,
     svc_uuid: windows::core::GUID,
     chr_uuid: windows::core::GUID,
+    mode: BluetoothCacheMode,
 ) -> Option<u8> {
     let svc_res = dev
-        .GetGattServicesForUuidWithCacheModeAsync(svc_uuid, BluetoothCacheMode::Uncached)
+        .GetGattServicesForUuidWithCacheModeAsync(svc_uuid, mode)
         .ok()?
         .join()
         .ok()?;
@@ -136,8 +180,18 @@ fn read_battery_level(
     }
     let svc: GattDeviceService = services.GetAt(0).ok()?;
 
+    let val = read_characteristic_byte(&svc, chr_uuid, mode);
+    let _ = svc.Close();
+    val
+}
+
+fn read_characteristic_byte(
+    svc: &GattDeviceService,
+    chr_uuid: windows::core::GUID,
+    mode: BluetoothCacheMode,
+) -> Option<u8> {
     let chr_res = svc
-        .GetCharacteristicsForUuidWithCacheModeAsync(chr_uuid, BluetoothCacheMode::Uncached)
+        .GetCharacteristicsForUuidWithCacheModeAsync(chr_uuid, mode)
         .ok()?
         .join()
         .ok()?;
@@ -151,7 +205,7 @@ fn read_battery_level(
     let ch = chars.GetAt(0).ok()?;
 
     let val_res = ch
-        .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
+        .ReadValueWithCacheModeAsync(mode)
         .ok()?
         .join()
         .ok()?;

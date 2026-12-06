@@ -66,7 +66,7 @@ impl AirPodsService {
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Option<BluetoothLEAdvertisementWatcher> {
         let watcher = BluetoothLEAdvertisementWatcher::new().ok()?;
-        let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Active);
+        let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Passive);
 
         let state_cb = Arc::clone(&state);
         let handler = TypedEventHandler::<
@@ -125,15 +125,25 @@ impl AirPodsService {
 
         if let Err(err) = watcher.Start() {
             log_line(&format!(
-                "AirPods BLE Active scan не запустился ({err}), пробуем Passive"
+                "AirPods BLE Passive scan не запустился ({err}), пробуем Active"
             ));
-            let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Passive);
+            let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Active);
             if let Err(err2) = watcher.Start() {
                 log_line(&format!("AirPods BLE watcher не удалось запустить: {err2}"));
                 return None;
             }
         }
         Some(watcher)
+    }
+
+    /// Проверяет, есть ли свежие BLE-данные (<= 5 с) для всех подключённых AirPods (или нет подключённых).
+    pub fn has_fresh_for_connected(&self) -> bool {
+        let paired = enumerate_paired_airpods();
+        let Ok(mut st) = self.state.lock() else {
+            return true;
+        };
+        let now_ms = st.now_ms();
+        st.tracker.has_fresh_ble_for_all(&paired, now_ms, 5_000)
     }
 
     /// Возвращает актуальные снимки всех подключённых AirPods (BLE + HFP fallback).
@@ -194,30 +204,26 @@ fn enumerate_paired_airpods() -> Vec<PairedAirPods> {
             }
             let len = inst_buf.iter().position(|&c| c == 0).unwrap_or(inst_buf.len());
             let inst = String::from_utf16_lossy(&inst_buf[..len]);
-            if let Some(pos) = inst.find("DEV_") {
-                if let Some(hex) = inst.get(pos + 4..pos + 16) {
-                    if let Ok(addr) = u64::from_str_radix(hex, 16) {
-                        aap_addrs.insert(addr);
-                        let mut t = DEVPROPTYPE(0);
-                        let mut c_val = 0u8;
-                        if unsafe {
-                            SetupDiGetDevicePropertyW(
-                                di,
-                                &dd,
-                                &K_IS_CONNECTED,
-                                &mut t,
-                                Some(std::slice::from_mut(&mut c_val)),
-                                None,
-                                0,
-                            )
-                        }
-                        .is_ok()
-                            && t == DEVPROP_TYPE_BOOLEAN
-                            && c_val != 0
-                        {
-                            conn_addrs.insert(addr);
-                        }
-                    }
+            if let Some(addr) = parse_dev_mac_from_instance_id(&inst) {
+                aap_addrs.insert(addr);
+                let mut t = DEVPROPTYPE(0);
+                let mut c_val = 0u8;
+                if unsafe {
+                    SetupDiGetDevicePropertyW(
+                        di,
+                        &dd,
+                        &K_IS_CONNECTED,
+                        &mut t,
+                        Some(std::slice::from_mut(&mut c_val)),
+                        None,
+                        0,
+                    )
+                }
+                .is_ok()
+                    && t == DEVPROP_TYPE_BOOLEAN
+                    && c_val != 0
+                {
+                    conn_addrs.insert(addr);
                 }
             }
         }
@@ -284,4 +290,25 @@ fn enumerate_paired_airpods() -> Vec<PairedAirPods> {
     }
 
     result
+}
+
+/// Извлекает 48-битный Bluetooth MAC-адрес из Windows PnP Instance ID (`BTHENUM\DEV_XXXXXXXXXXXX\...`).
+pub(crate) fn parse_dev_mac_from_instance_id(inst: &str) -> Option<u64> {
+    let pos = inst.find("DEV_")?;
+    let hex = inst.get(pos + 4..pos + 16)?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_dev_mac_from_instance_id;
+
+    #[test]
+    fn extracts_bt_mac_from_pnp_instance_id() {
+        assert_eq!(
+            parse_dev_mac_from_instance_id(r"BTHENUM\DEV_F8D3F09EEF3E\8&12345&0&BLUETOOTHDEVICE_F8D3F09EEF3E"),
+            Some(0xF8D3_F09E_EF3E)
+        );
+        assert_eq!(parse_dev_mac_from_instance_id(r"USB\VID_046D&PID_C53F\1234"), None);
+    }
 }

@@ -16,9 +16,9 @@ use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -60,6 +60,11 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 7;
 const TIMER_REPOSITION_ID: usize = 1;
 const TIMER_DEBOUNCE_REFRESH_ID: usize = 2;
 const TIMER_TRIM_RAM_ID: usize = 3;
+
+const NIN_SELECT: u32 = 0x0400;
+const NIN_KEYSELECT: u32 = 0x0401;
+const NIN_POPUPOPEN: u32 = 0x0406;
+const NIN_POPUPCLOSE: u32 = 0x0407;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -160,7 +165,7 @@ fn run_cli(arg: &str) -> i32 {
             0
         }
         "--list" => {
-            let devices = poll_once_with_airpods(1200);
+            let devices = poll_once_with_airpods(2200);
             if devices.is_empty() {
                 write_cli_line("Беспроводные устройства не обнаружены.");
             } else {
@@ -233,6 +238,7 @@ struct AppState {
     app_icon: Option<HICON>,
     light_theme: bool,
     last_log_sig: String,
+    last_tray_toggle: Option<Instant>,
 }
 
 impl AppState {
@@ -315,11 +321,13 @@ impl AppState {
     }
 
     fn anchor_rect(&self, from_tray: bool) -> RectI {
-        if !from_tray {
-            if let Some(ref w) = self.widget {
-                if w.alive() {
-                    return w.screen_rect();
-                }
+        if from_tray {
+            if let Some(rect) = self.tray.icon_rect() {
+                return rect;
+            }
+        } else if let Some(ref w) = self.widget {
+            if w.alive() {
+                return w.screen_rect();
             }
         }
         let mut pt = POINT::default();
@@ -359,7 +367,7 @@ impl AppState {
             }
         }
         if let Some(ref svc) = self.service {
-            svc.request_refresh();
+            svc.request_refresh(true);
         }
 
         let anchor = self.anchor_rect(from_tray);
@@ -369,7 +377,7 @@ impl AppState {
         }
     }
 
-    fn show_tooltip(&mut self) {
+    fn show_tooltip_at(&mut self, anchor: RectI, dpi: u32) {
         if self.flyout.as_ref().is_some_and(FlyoutWindow::is_visible) {
             return;
         }
@@ -380,19 +388,27 @@ impl AppState {
                 self.sync_ui();
             }
         }
-        let Some(ref tip) = self.tooltip else {
+        if let Some(ref tip) = self.tooltip {
+            tip.show(anchor, &self.devices, self.config.low_battery_threshold, dpi);
+        }
+    }
+
+    fn show_widget_tooltip(&mut self) {
+        let Some((rect, dpi)) = self
+            .widget
+            .as_ref()
+            .filter(|w| w.alive())
+            .map(|w| (w.screen_rect(), w.dpi()))
+        else {
             return;
         };
-        if let Some(ref w) = self.widget {
-            if w.alive() {
-                tip.show(
-                    w.screen_rect(),
-                    &self.devices,
-                    self.config.low_battery_threshold,
-                    w.dpi(),
-                );
-            }
-        }
+        self.show_tooltip_at(rect, dpi);
+    }
+
+    fn show_tray_tooltip(&mut self) {
+        let anchor = self.anchor_rect(true);
+        let dpi = self.current_dpi();
+        self.show_tooltip_at(anchor, dpi);
     }
 
     fn handle_flyout_actions(&mut self) {
@@ -409,7 +425,7 @@ impl AppState {
             match act {
                 FlyoutAction::Refresh => {
                     if let Some(ref svc) = self.service {
-                        svc.request_refresh();
+                        svc.request_refresh(true);
                     }
                 }
                 FlyoutAction::ToggleHidden(key) => {
@@ -511,14 +527,17 @@ fn main() {
         return;
     };
 
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(host_wnd_proc),
-        hInstance: hinst.into(),
-        lpszClassName: HOST_CLASS_NAME,
-        ..Default::default()
-    };
-    unsafe { RegisterClassExW(&wc) };
+    static HOST_REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !HOST_REGISTERED.swap(true, Ordering::SeqCst) {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(host_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: HOST_CLASS_NAME,
+            ..Default::default()
+        };
+        unsafe { RegisterClassExW(&wc) };
+    }
 
     let config = AppConfig::load_or_default(&config_path());
     let poll_secs = config.poll_interval_secs;
@@ -548,6 +567,7 @@ fn main() {
         app_icon,
         light_theme,
         last_log_sig: String::new(),
+        last_tray_toggle: None,
     }));
 
     let state_ptr = Box::into_raw(state);
@@ -710,7 +730,7 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_WIDGET_HOVER => {
-            cell.borrow_mut().show_tooltip();
+            cell.borrow_mut().show_widget_tooltip();
             LRESULT(0)
         }
         WM_WIDGET_LEAVE => {
@@ -725,8 +745,26 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_TRAY_CALLBACK => {
             let event = (lp.0 & 0xFFFF) as u32;
-            if event == WM_LBUTTONUP || event == WM_RBUTTONUP {
-                cell.borrow_mut().toggle_flyout(true);
+            match event {
+                NIN_POPUPOPEN => {
+                    cell.borrow_mut().show_tray_tooltip();
+                }
+                NIN_POPUPCLOSE => {
+                    if let Some(ref tip) = cell.borrow().tooltip {
+                        tip.hide();
+                    }
+                }
+                WM_LBUTTONUP | WM_RBUTTONUP | NIN_SELECT | NIN_KEYSELECT => {
+                    let mut st = cell.borrow_mut();
+                    let recently = st
+                        .last_tray_toggle
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(180));
+                    if !recently {
+                        st.last_tray_toggle = Some(Instant::now());
+                        st.toggle_flyout(true);
+                    }
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -749,7 +787,7 @@ unsafe extern "system" fn host_wnd_proc(
             } else if wp.0 == TIMER_DEBOUNCE_REFRESH_ID {
                 let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID);
                 if let Some(ref svc) = st.service {
-                    svc.request_refresh();
+                    svc.request_refresh(true);
                 }
             }
             LRESULT(0)
@@ -763,7 +801,7 @@ unsafe extern "system" fn host_wnd_proc(
             let ev = wp.0 as u32;
             if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
                 if let Some(ref svc) = cell.borrow().service {
-                    svc.request_refresh();
+                    svc.request_refresh(true);
                 }
             }
             LRESULT(1)

@@ -2,13 +2,14 @@
 
 use crate::ui::d2d::{D2DContext, Surface, TextAlign, Weight};
 use crate::ui::theme::{rgb, rgba, tone_color_dark, ICON_BADGE_BG, LIME, TEXT_PRIMARY};
-use battery_core::{tone_for_device, BatteryTone, DeviceSnapshot};
+use battery_core::{tone_for_device, BatteryTone, DeviceSnapshot, RectI};
 use std::collections::BTreeSet;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+    NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW,
+    NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
@@ -235,6 +236,25 @@ impl TrayController {
         copy_wide(&mut nid.szInfoTitle, title);
         copy_wide(&mut nid.szInfo, body);
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    }
+
+    pub fn icon_rect(&self) -> Option<RectI> {
+        if !self.added {
+            return None;
+        }
+        let nid = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_UID,
+            ..Default::default()
+        };
+        let r = unsafe { Shell_NotifyIconGetRect(&nid) }.ok()?;
+        Some(RectI {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        })
     }
 
     pub fn remove(&mut self) {

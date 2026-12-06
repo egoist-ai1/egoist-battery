@@ -22,10 +22,12 @@ if ($runningNew.Count -gt 0) {
     $quit = Start-Process -FilePath $installedExe -ArgumentList '--quit' -WindowStyle Hidden -PassThru
     $null = $quit.WaitForExit(8000)
     foreach ($p in $runningNew) {
-        if (-not $p.HasExited -and -not $p.WaitForExit(5000)) {
+        if (-not $p.HasExited -and -not $p.WaitForExit(3000)) {
             $p.Kill()
+            $null = $p.WaitForExit(5000)
         }
     }
+    Start-Sleep -Milliseconds 250
 }
 
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
@@ -50,7 +52,7 @@ Set-ItemProperty -LiteralPath $runPath -Name 'EgoistBattery' -Value ('"' + $inst
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\EgoistBattery'
 New-Item -Path $uninstallKey -Force | Out-Null
 Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayName' -Value 'Egoist Battery'
-Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayVersion' -Value '2.1.0'
+Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayVersion' -Value '2.2.0'
 Set-ItemProperty -LiteralPath $uninstallKey -Name 'Publisher' -Value 'Egoist AI'
 Set-ItemProperty -LiteralPath $uninstallKey -Name 'InstallLocation' -Value $installDir
 Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayIcon' -Value $installedExe

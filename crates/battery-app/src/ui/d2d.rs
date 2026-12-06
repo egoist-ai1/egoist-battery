@@ -3,6 +3,8 @@
 //! Отказ от D3D11/GPU-рендеринга полностью исключает загрузку видеодрайверов (>30 МБ RAM),
 //! а раздельные режимы `new_opaque` (ClearType) и `new_transparent` (Grayscale) дают чёткий текст.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{POINT, RECT, SIZE};
@@ -21,12 +23,13 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    IDWriteTypography, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_GDI_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -37,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINF
 use windows_numerics::Vector2;
 
 /// Выравнивание текста в DirectWrite.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextAlign {
     Left,
     Center,
@@ -45,7 +48,7 @@ pub enum TextAlign {
 }
 
 /// Доступные начертания шрифта.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Weight {
     Regular,
     Medium,
@@ -64,11 +67,21 @@ impl Weight {
     }
 }
 
-/// Фабрики Direct2D и DirectWrite, живущие всё время работы UI.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FormatKey {
+    family: String,
+    size_tenths: u16,
+    weight: Weight,
+    align: TextAlign,
+}
+
+/// Фабрики Direct2D и DirectWrite с кэшем `IDWriteTextFormat` и табличных цифр (`tnum`).
 pub struct D2DContext {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     round_stroke: Option<ID2D1StrokeStyle>,
+    tabular_typo: Option<IDWriteTypography>,
+    format_cache: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
 }
 
 impl D2DContext {
@@ -85,10 +98,20 @@ impl D2DContext {
         };
         let round_stroke = unsafe { factory.CreateStrokeStyle(&stroke_props, None) }.ok();
 
+        let tabular_typo = unsafe { dwrite.CreateTypography() }.ok().and_then(|typo| {
+            let feat = DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            };
+            unsafe { typo.AddFontFeature(feat) }.ok().map(|()| typo)
+        });
+
         Ok(Self {
             factory,
             dwrite,
             round_stroke,
+            tabular_typo,
+            format_cache: RefCell::new(HashMap::new()),
         })
     }
 
@@ -100,7 +123,7 @@ impl D2DContext {
         "Segoe UI Variable Text"
     }
 
-    /// Создаёт `IDWriteTextFormat` с обрезанием по символам (`…`) и без переноса строк.
+    /// Возвращает (из кэша или создаёт один раз) `IDWriteTextFormat` с обрезанием по символам (`…`).
     pub fn text_format(
         &self,
         family: &str,
@@ -108,6 +131,17 @@ impl D2DContext {
         weight: Weight,
         align: TextAlign,
     ) -> windows::core::Result<IDWriteTextFormat> {
+        let clamped_px = px_size.max(8.0);
+        let key = FormatKey {
+            family: family.to_string(),
+            size_tenths: (clamped_px * 10.0).round() as u16,
+            weight,
+            align,
+        };
+        if let Some(cached) = self.format_cache.borrow().get(&key) {
+            return Ok(cached.clone());
+        }
+
         let fam = HSTRING::from(family);
         let fmt = unsafe {
             self.dwrite.CreateTextFormat(
@@ -116,7 +150,7 @@ impl D2DContext {
                 weight.into_dw(),
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                px_size.max(8.0),
+                clamped_px,
                 w!("ru-RU"),
             )
         }?;
@@ -138,15 +172,41 @@ impl D2DContext {
                 let _ = fmt.SetTrimming(&trim, &ellipsis);
             }
         }
+        self.format_cache.borrow_mut().insert(key, fmt.clone());
         Ok(fmt)
     }
 
-    /// Измеряет ширину и высоту строки в пикселях.
-    pub fn measure_text(&self, text: &str, fmt: &IDWriteTextFormat) -> (f32, f32) {
+    fn create_layout_with_tnum(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        max_w: f32,
+        max_h: f32,
+        tabular: bool,
+    ) -> Option<IDWriteTextLayout> {
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let Ok(layout): windows::core::Result<IDWriteTextLayout> = (unsafe {
-            self.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 1024.0)
-        }) else {
+        let layout: IDWriteTextLayout = unsafe {
+            self.dwrite
+                .CreateTextLayout(&wide, fmt, max_w.max(1.0), max_h.max(1.0))
+        }
+        .ok()?;
+        if tabular {
+            if let Some(ref typo) = self.tabular_typo {
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: wide.len() as u32,
+                };
+                unsafe {
+                    let _ = layout.SetTypography(typo, range);
+                }
+            }
+        }
+        Some(layout)
+    }
+
+    /// Измеряет ширину и высоту строки с табличными цифрами (`tnum`) в пикселях.
+    pub fn measure_text_tabular(&self, text: &str, fmt: &IDWriteTextFormat) -> (f32, f32) {
+        let Some(layout) = self.create_layout_with_tnum(text, fmt, 4096.0, 1024.0, true) else {
             return (0.0, 0.0);
         };
         let mut metrics = Default::default();
@@ -342,6 +402,19 @@ impl Surface {
         }
     }
 
+    pub fn push_clip(&self, rect: D2D_RECT_F) {
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+
     pub fn draw_text(
         &self,
         text: &str,
@@ -366,6 +439,33 @@ impl Surface {
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_GDI_NATURAL,
                 );
+            }
+        }
+    }
+
+    /// Рисует текст с OpenType табличными цифрами (`tnum`) для ровного выравнивания процентов.
+    pub fn draw_text_tabular(
+        &self,
+        ctx: &D2DContext,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        color: D2D1_COLOR_F,
+    ) {
+        let w = (rect.right - rect.left).max(1.0);
+        let h = (rect.bottom - rect.top).max(1.0);
+        let Some(layout) = ctx.create_layout_with_tnum(text, fmt, w, h, true) else {
+            self.draw_text(text, fmt, rect, color);
+            return;
+        };
+        if let Ok(br) = self.brush(color) {
+            let origin = Vector2 {
+                X: rect.left.round(),
+                Y: rect.top.round(),
+            };
+            unsafe {
+                self.rt
+                    .DrawTextLayout(origin, &layout, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
     }

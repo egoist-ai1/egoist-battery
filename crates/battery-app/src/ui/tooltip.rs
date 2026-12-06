@@ -9,6 +9,7 @@ use crate::ui::{apply_win11_card_chrome, monitor_work_area};
 use battery_core::{clamp_popup_rect, format_age_ru, tone_for_device, DeviceSnapshot, RectI, SizeI};
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -39,16 +40,18 @@ impl TooltipWindow {
     pub fn new(d2d: std::rc::Rc<D2DContext>, dpi: u32) -> windows::core::Result<Self> {
         let hinst = unsafe { GetModuleHandleW(None)? };
         let class_name = w!("EgoistBattery_Tooltip");
-
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: hinst.into(),
-            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        unsafe { RegisterClassExW(&wc) };
+        static REGISTERED: AtomicBool = AtomicBool::new(false);
+        if !REGISTERED.swap(true, Ordering::SeqCst) {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            unsafe { RegisterClassExW(&wc) };
+        }
 
         let mut state = Box::new(RefCell::new(TooltipState {
             d2d,
@@ -297,7 +300,8 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
                 }
 
                 if let Some(ref fpct) = fmt_pct {
-                    surf.draw_text(
+                    surf.draw_text_tabular(
+                        &st.d2d,
                         &d.short_percent_text(),
                         fpct,
                         D2D_RECT_F {
@@ -364,5 +368,40 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_tooltip_subtitle;
+    use battery_core::model::{AirPodsDetails, AirPodsPart, BatteryAccuracy, ConnectionKind, DeviceKind, DeviceSnapshot};
+
+    #[test]
+    fn tooltip_subtitle_formats_airpods_buds_and_case() {
+        let snap = DeviceSnapshot {
+            key: "airpods:1234".to_string(),
+            name: "AirPods Pro".to_string(),
+            kind: DeviceKind::Earbuds,
+            connection: ConnectionKind::BluetoothLe,
+            percent: Some(30),
+            level_text: None,
+            accuracy: BatteryAccuracy::CoarseStep10,
+            charging: false,
+            asleep: false,
+            connected: true,
+            millivolts: None,
+            updated_age_secs: 0,
+            airpods: Some(AirPodsDetails {
+                left: AirPodsPart { percent: Some(80), charging: false, last_seen_secs: 0 },
+                right: AirPodsPart { percent: Some(30), charging: true, last_seen_secs: 0 },
+                case: AirPodsPart { percent: Some(70), charging: false, last_seen_secs: 120 },
+                model_name: "AirPods Pro (2 USB-C)".to_string(),
+                rssi: -52,
+                hfp_fallback: false,
+            }),
+            hidden: false,
+        };
+        let s = format_tooltip_subtitle(&snap);
+        assert_eq!(s, "Л 80% · П 30% (заряд) · Кейс 70% (2м) · шаг 10%");
     }
 }

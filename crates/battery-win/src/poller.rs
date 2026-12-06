@@ -1,13 +1,14 @@
 //! Главный координатор опроса батарей с быстрым push-каналом AirPods, GATT 1% и кэшем сна.
 
 use crate::drivers::airpods::AirPodsService;
-use crate::drivers::ble_gatt::poll_ble_gatt;
+use crate::drivers::ble_gatt::{poll_ble_gatt, BleGattCache};
 use crate::drivers::bluetooth::poll_bluetooth;
 use crate::drivers::generic_hid::poll_generic_hid;
 use crate::drivers::logitech::{poll_logitech, LogitechCache};
 use crate::drivers::playstation::poll_playstation;
 use crate::drivers::vendors::{
-    poll_corsair, poll_hyperx, poll_razer, poll_steelseries, HeadsetControlBridge,
+    poll_corsair, poll_extra_vendors, poll_hyperx, poll_razer, poll_steelseries,
+    HeadsetControlBridge,
 };
 use crate::drivers::xbox::poll_xbox;
 use crate::hid::{enum_hid, PollContext};
@@ -26,6 +27,7 @@ struct LastKnown {
 /// Движок однократного опроса (используется и в CLI `--list`, и в фоновом потоке GUI).
 pub struct BatteryPoller {
     logitech_cache: LogitechCache,
+    ble_cache: BleGattCache,
     hsc_bridge: HeadsetControlBridge,
     last_known: HashMap<String, LastKnown>,
 }
@@ -40,6 +42,7 @@ impl BatteryPoller {
     pub fn new() -> Self {
         Self {
             logitech_cache: LogitechCache::default(),
+            ble_cache: BleGattCache::default(),
             hsc_bridge: HeadsetControlBridge::new(),
             last_known: HashMap::new(),
         }
@@ -49,9 +52,22 @@ impl BatteryPoller {
     /// сохраняя последний заряд уснувших устройств.
     pub fn poll_non_airpods(
         &mut self,
-        airpods_names: &[String],
+        airpods_snaps: &[DeviceSnapshot],
         wait_hsc_initial: bool,
+        force_rescan: bool,
     ) -> Vec<DeviceSnapshot> {
+        if force_rescan {
+            self.logitech_cache.invalidate_absent_slots();
+            self.ble_cache.invalidate();
+        }
+
+        let airpods_names: Vec<String> = airpods_snaps.iter().map(|d| d.name.clone()).collect();
+        let airpods_macs: Vec<u64> = airpods_snaps
+            .iter()
+            .filter_map(|d| d.key.strip_prefix("airpods:"))
+            .filter_map(|hex| u64::from_str_radix(hex, 16).ok())
+            .collect();
+
         let colls = enum_hid();
         let mut ctx = PollContext::new(colls);
 
@@ -60,11 +76,18 @@ impl BatteryPoller {
         poll_steelseries(&mut ctx);
         poll_corsair(&mut ctx);
         poll_hyperx(&mut ctx);
+        poll_extra_vendors(&mut ctx);
         poll_playstation(&mut ctx);
         self.hsc_bridge.poll(&mut ctx, wait_hsc_initial);
         poll_generic_hid(&mut ctx);
-        poll_ble_gatt(&mut ctx, airpods_names);
-        poll_bluetooth(&mut ctx, airpods_names);
+        poll_ble_gatt(
+            &mut ctx,
+            &airpods_names,
+            &airpods_macs,
+            &mut self.ble_cache,
+            force_rescan,
+        );
+        poll_bluetooth(&mut ctx, &airpods_names);
         poll_xbox(&mut ctx);
 
         let mut list = ctx.into_snapshots();
@@ -106,8 +129,7 @@ impl BatteryPoller {
         wait_hsc_initial: bool,
     ) -> Vec<DeviceSnapshot> {
         let airpods_snaps = airpods_service.map(|s| s.snapshot()).unwrap_or_default();
-        let airpods_names: Vec<String> = airpods_snaps.iter().map(|d| d.name.clone()).collect();
-        let mut merged = self.poll_non_airpods(&airpods_names, wait_hsc_initial);
+        let mut merged = self.poll_non_airpods(&airpods_snaps, wait_hsc_initial, true);
         merged.extend(airpods_snaps);
         merged.sort_by(|a, b| a.name.cmp(&b.name));
         merged
@@ -134,12 +156,13 @@ pub fn dump_hid_collections() -> String {
     out
 }
 
-/// Выполняет однократный опрос всех устройств с кратким окном приёма BLE-пакетов AirPods (для CLI `--list`).
-pub fn poll_once_with_airpods(wait_ble_ms: u64) -> Vec<DeviceSnapshot> {
+/// Выполняет однократный опрос всех устройств с адаптивным ожиданием BLE-пакетов AirPods (для CLI `--list`).
+pub fn poll_once_with_airpods(max_wait_ble_ms: u64) -> Vec<DeviceSnapshot> {
     let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
     let airpods = AirPodsService::start(Arc::new(|| {}));
-    if wait_ble_ms > 0 {
-        thread::sleep(Duration::from_millis(wait_ble_ms));
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ble_ms);
+    while max_wait_ble_ms > 0 && Instant::now() < deadline && !airpods.has_fresh_for_connected() {
+        thread::sleep(Duration::from_millis(80));
     }
     let mut poller = BatteryPoller::new();
     let devices = poller.poll_all(Some(&airpods), true);
@@ -150,8 +173,14 @@ pub fn poll_once_with_airpods(wait_ble_ms: u64) -> Vec<DeviceSnapshot> {
     devices
 }
 
+struct WakeState {
+    refresh: bool,
+    force_rescan: bool,
+    stop: bool,
+}
+
 struct WakeSignal {
-    lock: Mutex<(bool, bool)>, // (refresh_requested, stop_requested)
+    lock: Mutex<WakeState>,
     cv: Condvar,
 }
 
@@ -170,7 +199,11 @@ impl BatteryService {
         on_others: Arc<dyn Fn(Vec<DeviceSnapshot>) + Send + Sync>,
     ) -> Self {
         let signal = Arc::new(WakeSignal {
-            lock: Mutex::new((true, false)),
+            lock: Mutex::new(WakeState {
+                refresh: true,
+                force_rescan: true,
+                stop: false,
+            }),
             cv: Condvar::new(),
         });
 
@@ -197,31 +230,33 @@ impl BatteryService {
         let worker = thread::spawn(move || {
             let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
             let mut poller = BatteryPoller::new();
+            let mut next_force_rescan = true;
 
             loop {
                 let ap = airpods_worker.snapshot();
-                let ap_names: Vec<String> = ap.iter().map(|d| d.name.clone()).collect();
-                on_airpods(ap);
-                let others = poller.poll_non_airpods(&ap_names, true);
+                on_airpods(ap.clone());
+                let others = poller.poll_non_airpods(&ap, true, next_force_rescan);
                 on_others(others);
 
                 let Ok(mut guard) = sig_worker.lock.lock() else {
                     break;
                 };
-                if guard.1 {
+                if guard.stop {
                     break;
                 }
-                if !guard.0 {
+                if !guard.refresh {
                     let (new_guard, _) = sig_worker
                         .cv
-                        .wait_timeout_while(guard, interval, |st| !st.0 && !st.1)
+                        .wait_timeout_while(guard, interval, |st| !st.refresh && !st.stop)
                         .unwrap_or_else(|e| e.into_inner());
                     guard = new_guard;
                 }
-                if guard.1 {
+                if guard.stop {
                     break;
                 }
-                guard.0 = false;
+                next_force_rescan = guard.force_rescan;
+                guard.refresh = false;
+                guard.force_rescan = false;
             }
 
             if ro_ok {
@@ -237,9 +272,10 @@ impl BatteryService {
     }
 
     /// Немедленно будит поток опроса и обновляет AirPods.
-    pub fn request_refresh(&self) {
+    pub fn request_refresh(&self, force_rescan: bool) {
         if let Ok(mut g) = self.signal.lock.lock() {
-            g.0 = true;
+            g.refresh = true;
+            g.force_rescan |= force_rescan;
             self.signal.cv.notify_one();
         }
     }
@@ -253,7 +289,7 @@ impl BatteryService {
 impl Drop for BatteryService {
     fn drop(&mut self) {
         if let Ok(mut g) = self.signal.lock.lock() {
-            g.1 = true;
+            g.stop = true;
             self.signal.cv.notify_one();
         }
         if let Some(worker) = self.worker.take() {

@@ -3,10 +3,12 @@
 use crate::hid::{hid_product_name, HidCollection, HidDevice, PollContext};
 use battery_core::model::{BatteryAccuracy, ConnectionKind, DeviceKind, DeviceSnapshot};
 use battery_core::vendors::{
-    clean_razer_name, parse_corsair_bragi_level, parse_headsetcontrol_json, parse_vendor_packet,
-    HeadsetControlDevice, VendorProtocol, VendorReading,
+    build_vendor_request, clean_razer_name, parse_corsair_bragi_level, parse_headsetcontrol_json,
+    parse_rongyuan_slots, parse_vendor_packet, HeadsetControlDevice, VendorProtocol, VendorReading,
+    RONGYUAN_RECEIVERS,
 };
 use std::process::Command;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -527,4 +529,260 @@ fn run_hsc(exe: &std::path::Path) -> Vec<HeadsetControlDevice> {
     };
     let text = String::from_utf8_lossy(&out.stdout);
     parse_headsetcontrol_json(&text)
+}
+
+// ---- Дополнительные игровые устройства (Kysona/ATK/Pulsar, LAMZU, Rongyuan, AULA, Keychron, Sony INZONE) ----
+
+/// Опрашивает дополнительные read-only вендорские HID-протоколы.
+pub fn poll_extra_vendors(ctx: &mut PollContext) {
+    poll_aula(ctx);
+    poll_kysona(ctx);
+    poll_lamzu(ctx);
+    poll_rongyuan(ctx);
+    poll_keychron(ctx);
+    poll_sony_inzone(ctx);
+}
+
+fn poll_aula(ctx: &mut PollContext) {
+    for (vid, pid) in ctx.products(0x3554) {
+        if pid != 0xFA09 {
+            continue;
+        }
+        let req = build_vendor_request(VendorProtocol::Aula);
+        for c in ctx.find(vid, pid, |c| {
+            c.page() == 0xFF02 && c.usage() == 0x0002 && c.out_len() >= 20 && c.in_len() >= 20
+        }) {
+            let Some(d) = HidDevice::open_rw(c) else { continue };
+            let reply = (0..2).find_map(|_| {
+                d.flush();
+                query_until(&d, &req, 600, |r| {
+                    parse_vendor_packet(VendorProtocol::Aula, pid, r).is_some()
+                })
+            });
+            if let Some(r) = reply {
+                if let Some(reading) = parse_vendor_packet(VendorProtocol::Aula, pid, &r) {
+                    ctx.add(
+                        vendor_snapshot(format!("aula:{vid:04X}:{pid:04X}"), None, reading),
+                        vid,
+                        pid,
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn poll_kysona(ctx: &mut PollContext) {
+    let mut seen_names: Vec<String> = Vec::new();
+    let req_online = build_vendor_request(VendorProtocol::Kysona { vid: 0, cmd: 0x03 });
+    let req_bat = build_vendor_request(VendorProtocol::Kysona { vid: 0, cmd: 0x04 });
+
+    for vendor in [0x3554u16, 0x373B, 0x3770, 0x33E4, 0x3710] {
+        for (vid, pid) in ctx.products(vendor) {
+            for c in ctx.find(vid, pid, |c| {
+                (c.out_len() == 17 && c.in_len() == 17)
+                    || (c.page() >= 0xFF00 && c.out_len() >= 17 && c.in_len() >= 17)
+            }) {
+                let Some(d) = HidDevice::open_rw(c) else { continue };
+                d.flush();
+                let mut connected = false;
+                let mut answered = false;
+                let proto_03 = VendorProtocol::Kysona { vid, cmd: 0x03 };
+                if let Some(r3) = query_until(&d, &req_online, 450, |r| {
+                    parse_vendor_packet(proto_03, pid, r).is_some()
+                }) {
+                    if let Some(st) = parse_vendor_packet(proto_03, pid, &r3) {
+                        answered = true;
+                        connected = st.connected;
+                    }
+                }
+
+                let proto_04 = VendorProtocol::Kysona { vid, cmd: 0x04 };
+                let bat_reading = if !answered || connected {
+                    d.flush();
+                    query_until(&d, &req_bat, 450, |r| {
+                        parse_vendor_packet(proto_04, pid, r).is_some()
+                    })
+                    .and_then(|r| parse_vendor_packet(proto_04, pid, &r))
+                } else {
+                    None
+                };
+
+                if !answered && bat_reading.is_none() {
+                    continue;
+                }
+
+                let raw_prod = hid_product_name(c);
+                let clean = clean_razer_name(&raw_prod);
+                let fallback_name = bat_reading.as_ref().map(|r| r.name).unwrap_or("Беспроводная мышь");
+                let resolved_name = if vid == 0x3770 || raw_prod.trim().is_empty() {
+                    fallback_name.to_string()
+                } else {
+                    clean
+                };
+                let charging = bat_reading.as_ref().is_some_and(|r| r.charging);
+                if seen_names.iter().any(|n| n == &resolved_name) {
+                    ctx.claim(vid, pid);
+                    if charging {
+                        ctx.mark_charging_by_name(&resolved_name);
+                    }
+                    break;
+                }
+                seen_names.push(resolved_name.clone());
+
+                let mut kind = ctx.resolve_kind(vid, pid, &resolved_name);
+                if kind == DeviceKind::Other {
+                    kind = DeviceKind::Mouse;
+                }
+                let reading = bat_reading.unwrap_or(VendorReading {
+                    name: fallback_name,
+                    kind,
+                    connection: ConnectionKind::Wireless24Ghz,
+                    connected,
+                    percent: None,
+                    charging: false,
+                    accuracy: BatteryAccuracy::Exact,
+                    millivolts: None,
+                });
+                let mut snap = vendor_snapshot(
+                    format!("kysona:{vid:04X}:{pid:04X}"),
+                    Some(resolved_name),
+                    reading,
+                );
+                snap.kind = kind;
+                ctx.add(snap, vid, pid);
+                break;
+            }
+        }
+    }
+}
+
+fn poll_lamzu(ctx: &mut PollContext) {
+    for vendor in [0x373Eu16, 0x37B0] {
+        let req = build_vendor_request(VendorProtocol::Lamzu { vid: vendor });
+        for (vid, pid) in ctx.products(vendor) {
+            for c in ctx.find(vid, pid, |c| c.feat_len() == 65) {
+                let Some(d) = HidDevice::open_feature_only(c) else { continue };
+                if !d.set_feature(&req) {
+                    continue;
+                }
+                thread::sleep(Duration::from_millis(100));
+                let Some(r) = d.get_feature(0) else { continue };
+                if let Some(reading) = parse_vendor_packet(VendorProtocol::Lamzu { vid }, pid, &r) {
+                    ctx.add(
+                        vendor_snapshot(format!("lamzu:{vid:04X}:{pid:04X}"), None, reading),
+                        vid,
+                        pid,
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn poll_rongyuan(ctx: &mut PollContext) {
+    let colls = ctx.filter_collections(|c| {
+        let key = ((c.vid as u32) << 16) | (c.pid as u32);
+        !ctx.is_claimed(c.vid, c.pid)
+            && RONGYUAN_RECEIVERS.contains(&key)
+            && c.iface == Some(2)
+            && c.page() == 0xFFFF
+            && c.usage() == 0x0002
+            && c.feat_len() >= 7
+    });
+
+    for c in colls {
+        if ctx.is_claimed(c.vid, c.pid) {
+            continue;
+        }
+        let Some(d) = HidDevice::open_feature_only(&c) else { continue };
+        let mut reply = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(100));
+            }
+            let mut cmd = vec![0u8; c.feat_len()];
+            cmd[1] = 0xF7;
+            if !d.set_feature(&cmd) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+            if let Some(r) = d.get_feature(0) {
+                if r.len() >= 7 && (r[2] | r[3] | r[4] | r[5] | r[6]) != 0 {
+                    reply = Some(r);
+                    break;
+                }
+            }
+        }
+        if let Some(r) = reply {
+            let prod = hid_product_name(&c);
+            for snap in parse_rongyuan_slots(c.vid, c.pid, &prod, &r) {
+                ctx.push_unclaimed(snap);
+            }
+            ctx.claim(c.vid, c.pid);
+        }
+    }
+}
+
+fn poll_keychron(ctx: &mut PollContext) {
+    let req_01 = build_vendor_request(VendorProtocol::Keychron { cmd: 0x01 });
+    let req_41 = build_vendor_request(VendorProtocol::Keychron { cmd: 0x41 });
+    for (vid, pid) in ctx.products(0x3434) {
+        for c in ctx.find(vid, pid, |c| c.page() >= 0xFF00 && c.out_len() == 65 && c.in_len() == 65) {
+            let Some(d) = HidDevice::open_rw(c) else { continue };
+            d.flush();
+            let reading_1 = query_until(&d, &req_01, 500, |r| {
+                r.len() >= 13 && r[0] == 0x01 && r[3] == 0x01
+            })
+            .and_then(|r| parse_vendor_packet(VendorProtocol::Keychron { cmd: 0x01 }, pid, &r));
+
+            let reading = if let Some(r) = reading_1 {
+                Some(r)
+            } else {
+                d.flush();
+                query_until(&d, &req_41, 500, |r| {
+                    r.len() >= 13 && r[0] == 0x41 && r[3] == 0x01
+                })
+                .and_then(|r| parse_vendor_packet(VendorProtocol::Keychron { cmd: 0x41 }, pid, &r))
+            };
+
+            if let Some(rd) = reading {
+                let prod = hid_product_name(c);
+                let name = if prod.is_empty() || prod.contains("Link") || prod.contains("Receiver") {
+                    None
+                } else {
+                    Some(prod)
+                };
+                ctx.add(vendor_snapshot(format!("keychron:{pid:04X}"), name, rd), vid, pid);
+                break;
+            }
+        }
+    }
+}
+
+static SONY_INZONE_TID: AtomicU16 = AtomicU16::new(2);
+
+fn poll_sony_inzone(ctx: &mut PollContext) {
+    for pid in [0x0FA8u16, 0x0EBF] {
+        if ctx.is_claimed(0x054C, pid) {
+            continue;
+        }
+        for c in ctx.find(0x054C, pid, |c| c.page() == 0xFF04 && c.out_len() >= 64) {
+            let Some(d) = HidDevice::open_rw(c) else { continue };
+            let tid = SONY_INZONE_TID.fetch_add(1, Ordering::Relaxed).max(2);
+            let proto = VendorProtocol::SonyInzone { expected_tid: tid };
+            let req = build_vendor_request(proto);
+            d.flush();
+            if let Some(r) = query_until(&d, &req, 1200, |r| {
+                parse_vendor_packet(proto, pid, r).is_some()
+            }) {
+                if let Some(reading) = parse_vendor_packet(proto, pid, &r) {
+                    ctx.add(vendor_snapshot(format!("inzone:{pid:04X}"), None, reading), 0x054C, pid);
+                    break;
+                }
+            }
+        }
+    }
 }

@@ -319,7 +319,7 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
     } else {
         for (i, d) in st.items.iter().enumerate() {
             let text = d.short_percent_text();
-            let (tw, _) = st.d2d.measure_text(&text, &fmt_pct);
+            let (tw, _) = st.d2d.measure_text_tabular(&text, &fmt_pct);
             total_w += icon_sz + icon_gap + tw.ceil();
             if d.charging {
                 total_w += px(2.0, dpi) + bolt_w;
@@ -393,7 +393,8 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
             x += icon_sz + icon_gap;
 
             let lay = &layouts[i];
-            surf.draw_text(
+            surf.draw_text_tabular(
+                &st.d2d,
                 &lay.text,
                 &fmt_pct,
                 D2D_RECT_F {

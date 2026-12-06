@@ -19,12 +19,22 @@ struct CachedDeviceMeta {
     kind: Option<DeviceKind>,
     features: HashMap<u16, Option<u8>>,
     is_hidpp10: Option<bool>,
+    absent_skips_left: u8,
 }
 
 /// Кэш протокола HID++, живущий между циклами опроса, чтобы не опрашивать Root Feature заново.
 #[derive(Debug, Default)]
 pub struct LogitechCache {
     devices: HashMap<(u16, u8), CachedDeviceMeta>,
+}
+
+impl LogitechCache {
+    /// Сбрасывает пропуск пустых слотов ресивера (например, при переподключении USB или ручном обновлении).
+    pub fn invalidate_absent_slots(&mut self) {
+        for meta in self.devices.values_mut() {
+            meta.absent_skips_left = 0;
+        }
+    }
 }
 
 struct HidppTransport {
@@ -167,6 +177,10 @@ pub fn poll_logitech(ctx: &mut PollContext, cache: &mut LogitechCache) {
         let mut any = false;
         for idx in indices {
             let meta = cache.devices.entry((pid, idx)).or_default();
+            if idx > 1 && meta.absent_skips_left > 0 {
+                meta.absent_skips_left -= 1;
+                continue;
+            }
             if let Some(snap) = poll_single_slot(
                 &transport,
                 pid,
@@ -193,13 +207,23 @@ fn poll_single_slot(
     is_headset_page: bool,
     meta: &mut CachedDeviceMeta,
 ) -> Option<DeviceSnapshot> {
-    let ping = h.request(idx, 0x00, 0x10 | SW_ID, &[0, 0, PING_MARKER], false, 350);
+    let unknown = meta.name.is_none() && meta.features.is_empty() && meta.is_hidpp10.is_none();
+    let ping_timeout_ms = if unknown { 75 } else { 300 };
+    let ping = h.request(
+        idx,
+        0x00,
+        0x10 | SW_ID,
+        &[0, 0, PING_MARKER],
+        false,
+        ping_timeout_ms,
+    );
 
     let mut asleep = false;
     let mut parsed: Option<ParsedBattery> = None;
 
     match ping {
         Reply::Ok(p) if p.len() >= 3 && p[0] >= 2 => {
+            meta.absent_skips_left = 0;
             meta.is_hidpp10 = Some(false);
             if meta.name.is_none() {
                 read_name_and_type_20(h, idx, meta);
@@ -211,6 +235,7 @@ fn poll_single_slot(
             }
         }
         Reply::Error(0x01) => {
+            meta.absent_skips_left = 0;
             meta.is_hidpp10 = Some(true);
             parsed = read_battery_10(h, idx);
         }
@@ -220,6 +245,10 @@ fn poll_single_slot(
             // Мышь на ресивере заснула — если мы уже знаем её имя/кэш, сообщаем asleep = true,
             // чтобы poller сохранил последний известный заряд!
             asleep = true;
+        }
+        Reply::Error(0x08 | 0x09) | Reply::Timeout if unknown && idx > 1 => {
+            meta.absent_skips_left = 12;
+            return None;
         }
         _ => return None,
     }
@@ -376,4 +405,31 @@ fn read_battery_10(h: &HidppTransport, idx: u8) -> Option<ParsedBattery> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CachedDeviceMeta, LogitechCache};
+
+    #[test]
+    fn invalidate_absent_slots_clears_skip_counters() {
+        let mut cache = LogitechCache::default();
+        cache.devices.insert(
+            (0xC53F, 2),
+            CachedDeviceMeta {
+                absent_skips_left: 12,
+                ..Default::default()
+            },
+        );
+        cache.devices.insert(
+            (0xC53F, 3),
+            CachedDeviceMeta {
+                absent_skips_left: 5,
+                ..Default::default()
+            },
+        );
+        cache.invalidate_absent_slots();
+        assert_eq!(cache.devices[&(0xC53F, 2)].absent_skips_left, 0);
+        assert_eq!(cache.devices[&(0xC53F, 3)].absent_skips_left, 0);
+    }
 }

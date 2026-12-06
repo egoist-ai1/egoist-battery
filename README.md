@@ -12,10 +12,10 @@
 - **Поддержка AirPods и Beats без потери данных о кейсе:** фоновый WinRT BLE-сканер декодирует отдельные заряды **Л / П / Кейс**, хранит закрытый кейс до 60 минут с честной пометкой давности и автоматически страхуется через Windows HFP.
 - **Широкая поддержка периферии:**
   - **Logitech HID++ 1.0/2.0** (Lightspeed, Bolt, Unifying, USB/BT, гарнитуры) с кэшем фич, дочитыванием `мВ` (`0x1001`) и сохранением показаний во время сна мыши;
-  - **BLE GATT Battery Service (`0x180F` / `0x2A19`)** — прямое чтение точного 1%-заряда у подключённых Bluetooth LE устройств без кэша Windows;
-  - **Apple AirPods / Beats** (BLE Proximity push + HFP) с мгновенным определением смены Л↔П и открытия кейса (аппаратный шаг протокола Apple BLE на Windows 11 — 10%, маркируется честно);
-  - **Sony DualSense / DualSense Edge / DualShock 4** (USB и Bluetooth);
-  - **Razer, SteelSeries, Corsair, HyperX** (+ опциональный мост к `headsetcontrol.exe`, если он лежит рядом);
+  - **BLE GATT Battery Service (`0x180F` / `0x2A19`)** — прямое чтение точного 1%-заряда у подключённых Bluetooth LE устройств (с бережным 60-секундным циклом некэшируемого опроса);
+  - **Apple AirPods / Beats** (`Passive` BLE Proximity push + HFP) с мгновенным определением смены Л↔П, открытия кейса и сохранением кэша кейса при ротации BLE-адреса (аппаратный шаг Apple BLE на Windows 11 — 10%, маркируется честно);
+  - **Sony DualSense / DualSense Edge / DualShock 4** (USB и Bluetooth) и **Sony INZONE H9 II / H5**;
+  - **Razer, SteelSeries, Corsair, HyperX, Kysona / ATK / VXE / Pulsar / Hitscan / G-Wolves, LAMZU, Rongyuan (Attack Shark / Ajazz), AULA (F75/F87/F99), Keychron** (+ опциональный мост к `headsetcontrol.exe`, если он лежит рядом);
   - **Xbox** (`Windows.Gaming.Input` и `XInput`) и стандартные Bluetooth / HID Battery устройства.
 - **Честная точность:** ступенчатые источники (шаг 10% у AirPods/DualSense или оценка по напряжению) честно помечаются в карточке, без подмены точности. Настройки оборудования не изменяются (только чтение).
 
