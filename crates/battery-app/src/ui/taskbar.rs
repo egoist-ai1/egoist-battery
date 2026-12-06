@@ -281,16 +281,16 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
     };
     st.last_dpi = dpi;
 
+    let pad_x = px(7.0, dpi);
+    let icon_sz = px(14.5, dpi);
+    let icon_gap = px(4.5, dpi);
+    let bolt_w = px(9.0, dpi);
+    let item_gap = px(10.5, dpi);
+
     let ui_fam = st.d2d.ui_font_family();
-    let Ok(fmt_pct) = st.d2d.text_format(ui_fam, px(12.5, dpi), Weight::Medium, TextAlign::Left) else {
+    let Ok(fmt_pct) = st.d2d.text_format(ui_fam, px(12.0, dpi), Weight::Medium, TextAlign::Left) else {
         return false;
     };
-
-    let pad_x = px(10.0, dpi);
-    let icon_sz = px(16.0, dpi);
-    let icon_gap = px(5.0, dpi);
-    let bolt_w = px(10.0, dpi);
-    let item_gap = px(14.0, dpi);
 
     // Считаем требуемую ширину виджета.
     struct ItemLayout {
@@ -328,13 +328,13 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
 
     surf.begin(rgba(0, 0, 0, 0.0));
 
-    // Мягкая подложка при наведении курсора (стиль Windows 11 + графит)
+    // Мягкая подложка при наведении курсора (деликатная, без лишнего воздуха)
     if st.hover {
-        let inset_y = px(5.0, dpi);
+        let inset_y = px(6.0, dpi);
         let pill_bg = if st.light_theme {
-            rgba(0, 0, 0, 0.07)
+            rgba(0, 0, 0, 0.05)
         } else {
-            rgba(255, 255, 255, 0.09)
+            rgba(255, 255, 255, 0.06)
         };
         surf.fill_rounded_rect(
             D2D_RECT_F {
@@ -343,7 +343,7 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
                 right: w_px as f32 - 1.0,
                 bottom: bar_h as f32 - inset_y,
             },
-            px(7.0, dpi),
+            px(5.0, dpi),
             pill_bg,
         );
     }
@@ -477,7 +477,7 @@ fn reposition_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
         y: bar.top,
     };
     let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(st.taskbar, &mut pt) };
-    let left = pt.x - st.width_px - px(2.0, dpi).round() as i32;
+    let left = pt.x - st.width_px - px(1.0, dpi).round() as i32;
 
     if let Some(rb) = st.rebar {
         if unsafe { IsWindow(Some(rb)).as_bool() } {

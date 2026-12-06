@@ -1,10 +1,9 @@
-//! Кастомная всплывающая подсказка в стиле Egoist Dark Glass (никогда не обрезается у края экрана).
+//! Компактная минималистичная всплывающая подсказка в стиле Egoist без лишних рамок и подложек.
 
 use crate::ui::d2d::{D2DContext, Surface, TextAlign, Weight};
 use crate::ui::icons::{draw_bolt, draw_device_icon};
 use crate::ui::theme::{
-    tone_color_dark, BG_CARD, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    TRACK_BG,
+    tone_color_dark, BG_SURFACE, DIVIDER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::{apply_win11_card_chrome, monitor_work_area};
 use battery_core::{clamp_popup_rect, format_age_ru, tone_for_device, DeviceSnapshot, RectI, SizeI};
@@ -136,28 +135,48 @@ fn px(v: f32, dpi: u32) -> f32 {
     v * (dpi as f32 / 96.0)
 }
 
-fn row_height(d: &DeviceSnapshot, dpi: u32) -> f32 {
-    if d.airpods.is_some() {
-        px(54.0, dpi)
-    } else {
-        px(40.0, dpi)
-    }
-}
-
 fn calc_size(st: &TooltipState) -> (i32, i32) {
     let dpi = st.dpi;
-    let w = px(320.0, dpi);
+    let w = px(252.0, dpi);
     if st.devices.is_empty() {
-        return (px(240.0, dpi).round() as i32, px(54.0, dpi).round() as i32);
+        return (px(210.0, dpi).round() as i32, px(40.0, dpi).round() as i32);
     }
-    let mut h = px(12.0, dpi) * 2.0;
-    for (i, d) in st.devices.iter().enumerate() {
-        h += row_height(d, dpi);
-        if i + 1 < st.devices.len() {
-            h += px(6.0, dpi);
-        }
-    }
+    let pad_y = px(9.0, dpi);
+    let row_h = px(34.0, dpi);
+    let gap = px(10.0, dpi);
+    let h = pad_y * 2.0 + (st.devices.len() as f32) * row_h + ((st.devices.len() - 1) as f32) * gap;
     (w.round() as i32, h.round() as i32)
+}
+
+fn format_tooltip_subtitle(d: &DeviceSnapshot) -> String {
+    if let Some(ref ap) = d.airpods {
+        let fmt_p = |p: Option<u8>, ch: bool, age_s: u64, is_case: bool| -> String {
+            match p {
+                Some(v) if ch => format!("{v}% ⚡"),
+                Some(v) if is_case && age_s >= 60 => format!("{v}% ({}м)", age_s / 60),
+                Some(v) => format!("{v}%"),
+                None => "—".to_string(),
+            }
+        };
+        return format!(
+            "Л {} · П {} · Кейс {}",
+            fmt_p(ap.left.percent, ap.left.charging, ap.left.last_seen_secs, false),
+            fmt_p(ap.right.percent, ap.right.charging, ap.right.last_seen_secs, false),
+            fmt_p(ap.case.percent, ap.case.charging, ap.case.last_seen_secs, true),
+        );
+    }
+
+    let mut parts = vec![d.connection.label_ru().to_string()];
+    if let Some(badge) = d.accuracy.badge_ru() {
+        parts.push(badge.to_string());
+    }
+    if let Some(mv) = d.millivolts {
+        parts.push(format!("{mv} мВ"));
+    }
+    if d.updated_age_secs >= 20 || d.asleep {
+        parts.push(format_age_ru(d.updated_age_secs, d.asleep));
+    }
+    parts.join(" · ")
 }
 
 fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
@@ -172,62 +191,71 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
     if let Ok(surf) = Surface::new(&st.d2d, w, h) {
         surf.begin(BG_SURFACE);
 
-        let pad = px(12.0, dpi);
+        let pad_x = px(12.0, dpi);
+        let pad_y = px(9.0, dpi);
+        let row_h = px(34.0, dpi);
+        let gap = px(10.0, dpi);
         let ui_fam = st.d2d.ui_font_family();
-        let disp_fam = st.d2d.display_font_family();
 
-        let fmt_name = st.d2d.text_format(ui_fam, px(12.5, dpi), Weight::Medium, TextAlign::Left).ok();
+        let fmt_name = st.d2d.text_format(ui_fam, px(12.0, dpi), Weight::SemiBold, TextAlign::Left).ok();
         let fmt_sub = st.d2d.text_format(ui_fam, px(10.5, dpi), Weight::Regular, TextAlign::Left).ok();
-        let fmt_pct = st.d2d.text_format(disp_fam, px(12.5, dpi), Weight::SemiBold, TextAlign::Right).ok();
+        let fmt_pct = st.d2d.text_format(ui_fam, px(12.0, dpi), Weight::SemiBold, TextAlign::Right).ok();
 
         if st.devices.is_empty() {
             if let Some(ref fnm) = fmt_name {
                 surf.draw_text(
-                    "Нет активных беспроводных устройств",
+                    "Нет подключённых устройств",
                     fnm,
                     D2D_RECT_F {
-                        left: pad,
+                        left: pad_x,
                         top: 0.0,
-                        right: w as f32 - pad,
+                        right: w as f32 - pad_x,
                         bottom: h as f32,
                     },
                     TEXT_SECONDARY,
                 );
             }
         } else {
-            let mut y = pad;
-            for d in &st.devices {
-                let rh = row_height(d, dpi);
-                let card = D2D_RECT_F {
-                    left: pad,
-                    top: y,
-                    right: w as f32 - pad,
-                    bottom: y + rh,
-                };
-                surf.fill_rounded_rect(card, px(8.0, dpi), BG_CARD);
-                surf.stroke_rounded_rect(card, px(8.0, dpi), BORDER_SUBTLE, 1.0);
+            let mut y = pad_y;
+            for (i, d) in st.devices.iter().enumerate() {
+                if i > 0 {
+                    let div_y = (y - gap * 0.5).round();
+                    surf.fill_rect(
+                        D2D_RECT_F {
+                            left: pad_x,
+                            top: div_y,
+                            right: w as f32 - pad_x,
+                            bottom: div_y + 1.0,
+                        },
+                        DIVIDER,
+                    );
+                }
 
                 let tone = tone_for_device(d, st.low_threshold);
                 let accent = tone_color_dark(tone);
 
+                let icon_sz = px(14.0, dpi);
                 let icon_rect = D2D_RECT_F {
-                    left: card.left + px(10.0, dpi),
-                    top: card.top + px(11.0, dpi),
-                    right: card.left + px(26.0, dpi),
-                    bottom: card.top + px(27.0, dpi),
+                    left: pad_x,
+                    top: y + px(2.0, dpi),
+                    right: pad_x + icon_sz,
+                    bottom: y + px(2.0, dpi) + icon_sz,
                 };
                 draw_device_icon(&st.d2d, &surf, d.kind, icon_rect, TEXT_PRIMARY);
 
-                let pct_w = px(58.0, dpi);
+                let pct_w = px(44.0, dpi);
+                let bolt_reserve = if d.charging { px(13.0, dpi) } else { 0.0 };
+                let name_right = w as f32 - pad_x - pct_w - bolt_reserve - px(8.0, dpi);
+
                 if let Some(ref fnm) = fmt_name {
                     surf.draw_text(
                         &d.name,
                         fnm,
                         D2D_RECT_F {
                             left: icon_rect.right + px(8.0, dpi),
-                            top: card.top + px(6.0, dpi),
-                            right: card.right - pct_w - px(10.0, dpi),
-                            bottom: card.top + px(24.0, dpi),
+                            top: y,
+                            right: name_right,
+                            bottom: y + px(18.0, dpi),
                         },
                         TEXT_PRIMARY,
                     );
@@ -238,10 +266,10 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
                         &st.d2d,
                         &surf,
                         D2D_RECT_F {
-                            left: card.right - pct_w - px(4.0, dpi),
-                            top: card.top + px(9.0, dpi),
-                            right: card.right - pct_w + px(8.0, dpi),
-                            bottom: card.top + px(21.0, dpi),
+                            left: w as f32 - pad_x - pct_w - px(10.0, dpi),
+                            top: y + px(3.5, dpi),
+                            right: w as f32 - pad_x - pct_w,
+                            bottom: y + px(14.5, dpi),
                         },
                         accent,
                     );
@@ -252,84 +280,31 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
                         &d.short_percent_text(),
                         fpct,
                         D2D_RECT_F {
-                            left: card.right - pct_w,
-                            top: card.top + px(6.0, dpi),
-                            right: card.right - px(10.0, dpi),
-                            bottom: card.top + px(24.0, dpi),
+                            left: w as f32 - pad_x - pct_w,
+                            top: y,
+                            right: w as f32 - pad_x,
+                            bottom: y + px(18.0, dpi),
                         },
                         accent,
                     );
                 }
 
-                // Подпись (AirPods детали или транспорт + возраст + мВ)
-                let sub_text = if let Some(ref ap) = d.airpods {
-                    let fmt_p = |p: Option<u8>, ch: bool| -> String {
-                        match p {
-                            Some(v) if ch => format!("{v}% ⚡"),
-                            Some(v) => format!("{v}%"),
-                            None => "—".to_string(),
-                        }
-                    };
-                    format!(
-                        "Л {} · П {} · Кейс {}  ·  шаг 10%",
-                        fmt_p(ap.left.percent, ap.left.charging),
-                        fmt_p(ap.right.percent, ap.right.charging),
-                        fmt_p(ap.case.percent, ap.case.charging),
-                    )
-                } else {
-                    let mut parts = vec![d.connection.label_ru().to_string()];
-                    if let Some(badge) = d.accuracy.badge_ru() {
-                        parts.push(badge.to_string());
-                    }
-                    if let Some(mv) = d.millivolts {
-                        parts.push(format!("{mv} мВ"));
-                    }
-                    if d.updated_age_secs >= 20 || d.asleep {
-                        parts.push(format_age_ru(d.updated_age_secs, d.asleep));
-                    }
-                    parts.join(" · ")
-                };
-
+                let sub_text = format_tooltip_subtitle(d);
                 if let Some(ref fsub) = fmt_sub {
                     surf.draw_text(
                         &sub_text,
                         fsub,
                         D2D_RECT_F {
                             left: icon_rect.right + px(8.0, dpi),
-                            top: card.top + px(23.0, dpi),
-                            right: card.right - px(10.0, dpi),
-                            bottom: card.bottom - px(7.0, dpi),
+                            top: y + px(18.0, dpi),
+                            right: w as f32 - pad_x,
+                            bottom: y + row_h,
                         },
                         TEXT_MUTED,
                     );
                 }
 
-                // Мини-прогресс-бар у нижнего края карточки
-                if let Some(pct) = d.percent {
-                    let bar_top = card.bottom - px(4.0, dpi);
-                    let bar_rect = D2D_RECT_F {
-                        left: card.left + px(10.0, dpi),
-                        top: bar_top,
-                        right: card.right - px(10.0, dpi),
-                        bottom: bar_top + px(2.0, dpi),
-                    };
-                    surf.fill_rounded_rect(bar_rect, 1.0, TRACK_BG);
-                    let fill_w = (bar_rect.right - bar_rect.left) * (pct as f32 / 100.0);
-                    if fill_w > 1.0 {
-                        surf.fill_rounded_rect(
-                            D2D_RECT_F {
-                                left: bar_rect.left,
-                                top: bar_rect.top,
-                                right: bar_rect.left + fill_w,
-                                bottom: bar_rect.bottom,
-                            },
-                            1.0,
-                            accent,
-                        );
-                    }
-                }
-
-                y += rh + px(6.0, dpi);
+                y += row_h + gap;
             }
         }
 

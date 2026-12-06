@@ -49,7 +49,7 @@ pub fn draw_device_icon(
     let ox = rect.left + (w - side) * 0.5;
     let oy = rect.top + (h - side) * 0.5;
     let s = side / 16.0;
-    let stroke = (1.4 * s).max(1.1);
+    let stroke = (1.25 * s).max(1.05);
 
     match kind {
         DeviceKind::Earbuds => draw_earbuds(ctx, surface, ox, oy, s, stroke, color),
@@ -152,18 +152,18 @@ fn draw_mouse(
     color: D2D1_COLOR_F,
 ) {
     let body = D2D_RECT_F {
-        left: ox + 3.6 * s,
-        top: oy + 1.8 * s,
-        right: ox + 12.4 * s,
-        bottom: oy + 14.2 * s,
+        left: ox + 4.1 * s,
+        top: oy + 2.0 * s,
+        right: ox + 11.9 * s,
+        bottom: oy + 14.0 * s,
     };
-    surface.stroke_rounded_rect(body, 4.4 * s, color, stroke);
+    surface.stroke_rounded_rect(body, 3.9 * s, color, stroke);
     // Колесо прокрутки
     surface.draw_line(
-        pt(8.0, 4.2, ox, oy, s),
-        pt(8.0, 6.8, ox, oy, s),
+        pt(8.0, 4.3, ox, oy, s),
+        pt(8.0, 6.7, ox, oy, s),
         color,
-        stroke * 1.15,
+        stroke,
     );
 }
 

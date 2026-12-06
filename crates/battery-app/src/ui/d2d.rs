@@ -1,7 +1,7 @@
 //! Холст Direct2D + DirectWrite поверх 32-битного premultiplied ARGB DIB-сегмента.
 //!
-//! Такой подход даёт кристально чёткую векторную графику и текст без мерцания, работает
-//! с прозрачным фоном через `UpdateLayeredWindow` и не требует пересоздания GPU-ресурсов.
+//! Обеспечивает аппаратный grayscale-антиалиасинг текста, автоматическое обрезание длинных строк
+//! с многоточием (`SetTrimming`) и жёсткий `CLIP`, исключая любые наложения текста.
 
 use std::ffi::c_void;
 use windows::core::{w, HSTRING};
@@ -12,9 +12,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
@@ -22,16 +23,16 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
-use windows_numerics::Vector2;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
+use windows_numerics::Vector2;
 
 /// Выравнивание текста в DirectWrite.
 #[derive(Debug, Clone, Copy)]
@@ -66,8 +67,8 @@ pub struct D2DContext {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     round_stroke: Option<ID2D1StrokeStyle>,
-    has_unbounded: bool,
-    has_onest: bool,
+    has_segoe_var_disp: bool,
+    has_segoe_var_text: bool,
 }
 
 impl D2DContext {
@@ -84,15 +85,15 @@ impl D2DContext {
         };
         let round_stroke = unsafe { factory.CreateStrokeStyle(&stroke_props, None) }.ok();
 
-        let has_unbounded = Self::font_exists(&dwrite, "Unbounded");
-        let has_onest = Self::font_exists(&dwrite, "Onest");
+        let has_segoe_var_disp = Self::font_exists(&dwrite, "Segoe UI Variable Display");
+        let has_segoe_var_text = Self::font_exists(&dwrite, "Segoe UI Variable Text");
 
         Ok(Self {
             factory,
             dwrite,
             round_stroke,
-            has_unbounded,
-            has_onest,
+            has_segoe_var_disp,
+            has_segoe_var_text,
         })
     }
 
@@ -115,22 +116,22 @@ impl D2DContext {
     }
 
     pub fn display_font_family(&self) -> &'static str {
-        if self.has_unbounded {
-            "Unbounded"
-        } else {
+        if self.has_segoe_var_disp {
             "Segoe UI Variable Display"
+        } else {
+            "Segoe UI"
         }
     }
 
     pub fn ui_font_family(&self) -> &'static str {
-        if self.has_onest {
-            "Onest"
-        } else {
+        if self.has_segoe_var_text {
             "Segoe UI Variable Text"
+        } else {
+            "Segoe UI"
         }
     }
 
-    /// Создаёт `IDWriteTextFormat` в логических пикселях, уже умноженных на масштаб DPI.
+    /// Создаёт `IDWriteTextFormat` с обрезанием по символам (`…`) и без переноса строк.
     pub fn text_format(
         &self,
         family: &str,
@@ -159,6 +160,14 @@ impl D2DContext {
             let _ = fmt.SetTextAlignment(d_align);
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if let Ok(ellipsis) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trim, &ellipsis);
+            }
         }
         Ok(fmt)
     }
@@ -214,7 +223,7 @@ impl Surface {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: w,
-                biHeight: -h, // top-down DIB для D2D и GDI
+                biHeight: -h,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -228,7 +237,6 @@ impl Surface {
             unsafe { CreateDIBSection(Some(hdc), &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }?;
         let old_obj = unsafe { SelectObject(hdc, bitmap.into()) };
 
-        // Очищаем альфу перед первым BindDC.
         unsafe {
             std::ptr::write_bytes(bits_ptr.cast::<u8>(), 0, (w as usize) * (h as usize) * 4);
         }
@@ -253,6 +261,7 @@ impl Surface {
         unsafe {
             rt.BindDC(hdc, &rc)?;
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
 
         Ok(Self {
@@ -281,7 +290,7 @@ impl Surface {
         }
     }
 
-    /// Делает 1-альфа (alpha >= 1) фон по всему буферу прозрачным на вид, но принимающим клики мыши.
+    /// Делает буфер минимально кликабельным (alpha >= 1) без визуального следа.
     pub fn ensure_hit_testable(&mut self) {
         let count = (self.width as usize) * (self.height as usize);
         let px = unsafe { std::slice::from_raw_parts_mut(self.bits.cast::<u32>(), count) };
@@ -296,12 +305,7 @@ impl Surface {
         unsafe { self.rt.CreateSolidColorBrush(&color, None) }
     }
 
-    pub fn fill_rounded_rect(
-        &self,
-        rect: D2D_RECT_F,
-        radius: f32,
-        color: D2D1_COLOR_F,
-    ) {
+    pub fn fill_rounded_rect(&self, rect: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F) {
         if let Ok(br) = self.brush(color) {
             let rr = D2D1_ROUNDED_RECT {
                 rect,
@@ -333,6 +337,14 @@ impl Surface {
         }
     }
 
+    pub fn fill_rect(&self, rect: D2D_RECT_F, color: D2D1_COLOR_F) {
+        if let Ok(br) = self.brush(color) {
+            unsafe {
+                self.rt.FillRectangle(&rect, &br);
+            }
+        }
+    }
+
     pub fn draw_text(
         &self,
         text: &str,
@@ -341,27 +353,27 @@ impl Surface {
         color: D2D1_COLOR_F,
     ) {
         if let Ok(br) = self.brush(color) {
+            let snapped = D2D_RECT_F {
+                left: rect.left.round(),
+                top: rect.top.round(),
+                right: rect.right.round(),
+                bottom: rect.bottom.round(),
+            };
             let wide: Vec<u16> = text.encode_utf16().collect();
             unsafe {
                 self.rt.DrawText(
                     &wide,
                     fmt,
-                    &rect,
+                    &snapped,
                     &br,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
         }
     }
 
-    pub fn draw_line(
-        &self,
-        p0: Vector2,
-        p1: Vector2,
-        color: D2D1_COLOR_F,
-        stroke_width: f32,
-    ) {
+    pub fn draw_line(&self, p0: Vector2, p1: Vector2, color: D2D1_COLOR_F, stroke_width: f32) {
         if let Ok(br) = self.brush(color) {
             unsafe {
                 self.rt
@@ -402,7 +414,7 @@ impl Surface {
         }
     }
 
-    /// Превращает нарисованный 32-битный ARGB холст в нативный `HICON` для трея/окна.
+    /// Превращает нарисованный 32-битный ARGB холст в нативный `HICON`.
     pub fn to_icon(&self) -> Option<HICON> {
         let info = ICONINFO {
             fIcon: true.into(),

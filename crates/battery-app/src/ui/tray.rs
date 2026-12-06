@@ -1,7 +1,7 @@
 //! Значок в области уведомлений Windows (трей) и системные оповещения о низком заряде.
 
 use crate::ui::d2d::{D2DContext, Surface, TextAlign, Weight};
-use crate::ui::theme::{rgb, rgba, tone_color_dark, BG_CARD, LIME, TEXT_PRIMARY};
+use crate::ui::theme::{rgb, rgba, tone_color_dark, ICON_BADGE_BG, LIME, TEXT_PRIMARY};
 use battery_core::{tone_for_device, BatteryTone, DeviceSnapshot};
 use std::collections::BTreeSet;
 use windows::Win32::Foundation::HWND;
@@ -38,7 +38,7 @@ pub fn build_tray_icon(
         right: 30.0,
         bottom: 30.0,
     };
-    surf.fill_rounded_rect(outer, 8.0, BG_CARD);
+    surf.fill_rounded_rect(outer, 8.0, ICON_BADGE_BG);
     surf.stroke_rounded_rect(outer, 8.0, col, 2.0);
 
     // Акцентная полоса заряда снизу внутри значка
