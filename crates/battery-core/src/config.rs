@@ -31,7 +31,7 @@ impl Default for AppConfig {
             hidden_keys: BTreeSet::new(),
             display_mode: DisplayMode::TaskbarWidget,
             low_battery_threshold: 15,
-            poll_interval_secs: 15,
+            poll_interval_secs: 10,
         }
     }
 }

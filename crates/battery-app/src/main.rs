@@ -60,6 +60,16 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 7;
 const TIMER_REPOSITION_ID: usize = 1;
 const TIMER_DEBOUNCE_REFRESH_ID: usize = 2;
 const TIMER_TRIM_RAM_ID: usize = 3;
+const TIMER_FOLLOWUP_1_ID: usize = 4;
+const TIMER_FOLLOWUP_2_ID: usize = 5;
+
+fn schedule_hotplug_wave(hwnd: HWND) {
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID, 350, None);
+        SetTimer(Some(hwnd), TIMER_FOLLOWUP_1_ID, 1800, None);
+        SetTimer(Some(hwnd), TIMER_FOLLOWUP_2_ID, 4200, None);
+    }
+}
 
 const NIN_SELECT: u32 = 0x0400;
 const NIN_KEYSELECT: u32 = 0x0401;
@@ -670,6 +680,8 @@ fn main() {
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_REPOSITION_ID);
         let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID);
+        let _ = KillTimer(Some(hwnd), TIMER_FOLLOWUP_1_ID);
+        let _ = KillTimer(Some(hwnd), TIMER_FOLLOWUP_2_ID);
         let _ = KillTimer(Some(hwnd), TIMER_TRIM_RAM_ID);
         drop(Box::from_raw(state_ptr));
         CoUninitialize();
@@ -784,8 +796,11 @@ unsafe extern "system" fn host_wnd_proc(
                 if need_reattach && want_widget {
                     st.sync_ui();
                 }
-            } else if wp.0 == TIMER_DEBOUNCE_REFRESH_ID {
-                let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID);
+            } else if matches!(
+                wp.0,
+                TIMER_DEBOUNCE_REFRESH_ID | TIMER_FOLLOWUP_1_ID | TIMER_FOLLOWUP_2_ID
+            ) {
+                let _ = KillTimer(Some(hwnd), wp.0);
                 if let Some(ref svc) = st.service {
                     svc.request_refresh(true);
                 }
@@ -793,8 +808,8 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_DEVICECHANGE => {
-            // Быстрый отклик (350 мс) на подключение/отключение USB, BT, HID и ресиверов.
-            SetTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID, 350, None);
+            // Многоступенчатый добор (350мс / 1.8с / 4.2с): мгновенно ловит USB/HID и дожидается инициализации Bluetooth/HFP.
+            schedule_hotplug_wave(hwnd);
             LRESULT(1)
         }
         WM_POWERBROADCAST => {
@@ -803,6 +818,7 @@ unsafe extern "system" fn host_wnd_proc(
                 if let Some(ref svc) = cell.borrow().service {
                     svc.request_refresh(true);
                 }
+                schedule_hotplug_wave(hwnd);
             }
             LRESULT(1)
         }

@@ -43,10 +43,14 @@ if (Test-Path -LiteralPath $uninstallSrc) {
     Copy-Item -LiteralPath $uninstallSrc -Destination (Join-Path $installDir 'Uninstall.ps1') -Force
 }
 
-# Регистрируем автозапуск текущего пользователя.
+# Регистрируем автозапуск текущего пользователя и снимаем возможную блокировку StartupApproved.
 $runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 New-Item -Path $runPath -Force | Out-Null
 Set-ItemProperty -LiteralPath $runPath -Name 'EgoistBattery' -Value ('"' + $installedExe + '"')
+$approvedPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+if (Test-Path -LiteralPath $approvedPath) {
+    Remove-ItemProperty -LiteralPath $approvedPath -Name 'EgoistBattery' -ErrorAction SilentlyContinue
+}
 
 # Регистрируем удаление в Параметрах Windows -> Приложения.
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\EgoistBattery'

@@ -247,7 +247,7 @@ fn poll_single_slot(
             asleep = true;
         }
         Reply::Error(0x08 | 0x09) | Reply::Timeout if unknown && idx > 1 => {
-            meta.absent_skips_left = 12;
+            meta.absent_skips_left = 3;
             return None;
         }
         _ => return None,

@@ -6,6 +6,7 @@ use crate::logging::log_line;
 use battery_core::airpods::{AirPodsTracker, PairedAirPods, APPLE_COMPANY_ID};
 use battery_core::DeviceSnapshot;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::GUID;
@@ -34,6 +35,7 @@ const K_IS_CONNECTED: DEVPROPKEY = DEVPROPKEY {
 
 struct TrackerState {
     started_at: Instant,
+    last_conn_probe_ms: u64,
     tracker: AirPodsTracker,
 }
 
@@ -46,6 +48,7 @@ impl TrackerState {
 /// Управляет фоновым BLE-наблюдателем WinRT и связывает рекламу с подключёнными AirPods.
 pub struct AirPodsService {
     state: Arc<Mutex<TrackerState>>,
+    has_connected: Arc<AtomicBool>,
     watcher: Option<BluetoothLEAdvertisementWatcher>,
 }
 
@@ -54,15 +57,22 @@ impl AirPodsService {
     pub fn start(on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
         let state = Arc::new(Mutex::new(TrackerState {
             started_at: Instant::now(),
+            last_conn_probe_ms: 0,
             tracker: AirPodsTracker::new(),
         }));
+        let has_connected = Arc::new(AtomicBool::new(false));
 
-        let watcher = Self::start_watcher(Arc::clone(&state), on_change);
-        Self { state, watcher }
+        let watcher = Self::start_watcher(Arc::clone(&state), Arc::clone(&has_connected), on_change);
+        Self {
+            state,
+            has_connected,
+            watcher,
+        }
     }
 
     fn start_watcher(
         state: Arc<Mutex<TrackerState>>,
+        has_connected: Arc<AtomicBool>,
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Option<BluetoothLEAdvertisementWatcher> {
         let watcher = BluetoothLEAdvertisementWatcher::new().ok()?;
@@ -92,6 +102,8 @@ impl AirPodsService {
             }
 
             let mut changed = false;
+            let mut valid_apple = false;
+            let mut probe_due = false;
             for i in 0..count {
                 let Ok(section) = mfg_list.GetAt(i) else { continue };
                 let Ok(buf) = section.Data() else { continue };
@@ -106,12 +118,26 @@ impl AirPodsService {
                 if reader.ReadBytes(&mut bytes).is_err() {
                     continue;
                 }
+                if rssi >= -85 {
+                    valid_apple = true;
+                }
                 if let Ok(mut st) = state_cb.lock() {
                     let now_ms = st.now_ms();
                     if st.tracker.ingest_advertisement(ble_addr, rssi, &bytes, now_ms) {
                         changed = true;
                     }
+                    if valid_apple
+                        && !changed
+                        && !has_connected.load(Ordering::Relaxed)
+                        && now_ms.saturating_sub(st.last_conn_probe_ms) >= 900
+                    {
+                        st.last_conn_probe_ms = now_ms;
+                        probe_due = true;
+                    }
                 }
+            }
+            if !changed && probe_due && enumerate_paired_airpods().iter().any(|d| d.connected) {
+                changed = true;
             }
             if changed {
                 on_change();
@@ -150,13 +176,16 @@ impl AirPodsService {
     pub fn snapshot(&self) -> Vec<DeviceSnapshot> {
         let paired = enumerate_paired_airpods();
         if paired.is_empty() {
+            self.has_connected.store(false, Ordering::Relaxed);
             return Vec::new();
         }
         let Ok(mut st) = self.state.lock() else {
             return Vec::new();
         };
         let now_ms = st.now_ms();
-        st.tracker.snapshots(&paired, now_ms)
+        let out = st.tracker.snapshots(&paired, now_ms);
+        self.has_connected.store(!out.is_empty(), Ordering::Relaxed);
+        out
     }
 }
 
