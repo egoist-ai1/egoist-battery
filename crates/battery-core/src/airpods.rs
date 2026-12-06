@@ -1,0 +1,488 @@
+//! Декодирование Apple BLE Proximity Pairing (Company ID `0x004C`) и трекинг состояния AirPods.
+//!
+//! Особенность протокола Apple: закрытый кейс прекращает вещать через ~10 секунд, а наушник внутри
+//! закрытого кейса не передаётся, когда активен второй наушник. Чтобы не терять информацию сразу,
+//! применяются раздельные TTL: 10 минут для наушников и 60 минут для кейса с честной меткой возраста.
+
+use crate::model::{AirPodsDetails, AirPodsPart, BatteryAccuracy, ConnectionKind, DeviceKind, DeviceSnapshot};
+use std::collections::BTreeMap;
+
+/// Идентификатор компании Apple в BLE Manufacturer Data.
+pub const APPLE_COMPANY_ID: u16 = 0x004C;
+
+/// Сроки жизни и фильтрации BLE-пакетов AirPods (в миллисекундах).
+const PACKET_TYPE_PROXIMITY_PAIRING: u8 = 0x07;
+const PACKET_LEN_PROXIMITY: u8 = 0x19;
+const MIN_PACKET_LEN: usize = 27;
+const MIN_RSSI_DBM: i16 = -85;
+const BUD_FRESH_MS: u64 = 90_000;
+const BUD_EXPIRE_MS: u64 = 600_000;
+const CASE_EXPIRE_MS: u64 = 3_600_000;
+const AMBIGUITY_WINDOW_MS: u64 = 15_000;
+const MIN_RSSI_MARGIN_DBM: i16 = 10;
+
+/// Информация об одном спаренном/подключённом устройстве AirPods со стороны ОС.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedAirPods {
+    pub key_id: String,
+    pub display_name: String,
+    pub address: u64,
+    pub connected: bool,
+    pub hfp_percent: Option<u8>,
+}
+
+/// Распакованный BLE-пакет Proximity Pairing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BleProximityPacket {
+    model_id: u16,
+    model_name: &'static str,
+    left: Option<u8>,
+    right: Option<u8>,
+    case: Option<u8>,
+    left_charging: bool,
+    right_charging: bool,
+    case_charging: bool,
+    is_headphone_single: bool,
+}
+
+fn model_name_from_id(model_id: u16) -> Option<&'static str> {
+    let name = match model_id {
+        0x2002 => "AirPods (1)",
+        0x200F => "AirPods (2)",
+        0x2013 => "AirPods (3)",
+        0x2019 => "AirPods (4)",
+        0x201B => "AirPods (4 ANC)",
+        0x200E => "AirPods Pro",
+        0x2014 => "AirPods Pro (2)",
+        0x2024 | 0x2027 => "AirPods Pro (2 USB-C)",
+        0x200A => "AirPods Max",
+        0x201F => "AirPods Max (USB-C)",
+        0x2003 => "Powerbeats3",
+        0x200B => "Powerbeats Pro",
+        0x200C => "Beats Solo Pro",
+        0x2010 => "Beats Flex",
+        0x2011 => "Beats Studio Buds",
+        0x2016 => "Beats Studio Buds+",
+        0x2012 => "Beats Fit Pro",
+        0x2017 => "Beats Studio Pro",
+        _ => return None,
+    };
+    Some(name)
+}
+
+/// Декодирует сырой Manufacturer Data буфер Apple (`0x004C`, 27-байтный Proximity-пакет).
+fn decode_proximity_packet(data: &[u8]) -> Option<BleProximityPacket> {
+    if data.len() < MIN_PACKET_LEN {
+        return None;
+    }
+    if data[0] != PACKET_TYPE_PROXIMITY_PAIRING || data[1] != PACKET_LEN_PROXIMITY || data[2] != 0x01
+    {
+        return None;
+    }
+
+    let model_id = u16::from_le_bytes([data[3], data[4]]);
+    let model_name = model_name_from_id(model_id)?;
+
+    let current = nibble_to_percent(data[6] & 0x0F);
+    let current_charging = (data[7] & 0x10) != 0;
+
+    // AirPods Max имеют одну общую батарею (без Л/П/Кейса).
+    if matches!(model_id, 0x200A | 0x201F) {
+        return Some(BleProximityPacket {
+            model_id,
+            model_name,
+            left: None,
+            right: current,
+            case: None,
+            left_charging: false,
+            right_charging: current_charging,
+            case_charging: false,
+            is_headphone_single: true,
+        });
+    }
+
+    let other = nibble_to_percent((data[6] >> 4) & 0x0F);
+    let other_charging = (data[7] & 0x20) != 0;
+    let left_broadcast = (data[5] & 0x20) != 0;
+
+    Some(BleProximityPacket {
+        model_id,
+        model_name,
+        left: if left_broadcast { current } else { other },
+        right: if left_broadcast { other } else { current },
+        case: nibble_to_percent(data[7] & 0x0F),
+        left_charging: if left_broadcast { current_charging } else { other_charging },
+        right_charging: if left_broadcast { other_charging } else { current_charging },
+        case_charging: (data[7] & 0x40) != 0,
+        is_headphone_single: false,
+    })
+}
+
+fn nibble_to_percent(nibble: u8) -> Option<u8> {
+    if nibble <= 10 {
+        Some(nibble * 10)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedComponent {
+    percent: Option<u8>,
+    charging: bool,
+    updated_ms: u64,
+}
+
+impl CachedComponent {
+    fn update(&mut self, percent: Option<u8>, charging: bool, now_ms: u64) {
+        if let Some(p) = percent {
+            self.percent = Some(p);
+            self.charging = charging;
+            self.updated_ms = now_ms;
+        }
+    }
+
+    fn as_part(&self, now_ms: u64, ttl_ms: u64) -> AirPodsPart {
+        if let Some(p) = self.percent {
+            let age_ms = now_ms.saturating_sub(self.updated_ms);
+            if age_ms <= ttl_ms {
+                return AirPodsPart {
+                    percent: Some(p),
+                    charging: self.charging,
+                    last_seen_secs: age_ms / 1000,
+                };
+            }
+        }
+        AirPodsPart::default()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BleCandidate {
+    ble_addr: u64,
+    rssi: i16,
+    last_packet_ms: u64,
+    model_id: u16,
+    model_name: String,
+    is_headphone_single: bool,
+    left: CachedComponent,
+    right: CachedComponent,
+    case: CachedComponent,
+}
+
+/// Трекер BLE-кандидатов AirPods, связывающий рекламные пакеты со спаренными устройствами ОС.
+#[derive(Debug, Default)]
+pub struct AirPodsTracker {
+    candidates: BTreeMap<u64, BleCandidate>,
+    preferred_ble_by_device: BTreeMap<String, u64>,
+}
+
+impl AirPodsTracker {
+    /// Создаёт новый пустой трекер.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Фиксирует пришедший BLE-пакет от кандидата `ble_addr`. Возвращает `true`, если состояние обновилось.
+    pub fn ingest_advertisement(
+        &mut self,
+        ble_addr: u64,
+        rssi: i16,
+        data: &[u8],
+        now_ms: u64,
+    ) -> bool {
+        if rssi < MIN_RSSI_DBM {
+            return false;
+        }
+        let Some(pkt) = decode_proximity_packet(data) else {
+            return false;
+        };
+
+        let entry = self.candidates.entry(ble_addr).or_insert_with(|| BleCandidate {
+            ble_addr,
+            rssi,
+            last_packet_ms: now_ms,
+            model_id: pkt.model_id,
+            model_name: pkt.model_name.to_string(),
+            is_headphone_single: pkt.is_headphone_single,
+            left: CachedComponent::default(),
+            right: CachedComponent::default(),
+            case: CachedComponent::default(),
+        });
+
+        let changed = (pkt.left.is_some()
+            && (entry.left.percent != pkt.left || entry.left.charging != pkt.left_charging))
+            || (pkt.right.is_some()
+                && (entry.right.percent != pkt.right
+                    || entry.right.charging != pkt.right_charging))
+            || (pkt.case.is_some()
+                && (entry.case.percent != pkt.case || entry.case.charging != pkt.case_charging))
+            || entry.model_id != pkt.model_id;
+
+        entry.rssi = rssi;
+        entry.last_packet_ms = now_ms;
+        entry.model_id = pkt.model_id;
+        entry.model_name = pkt.model_name.to_string();
+        entry.is_headphone_single = pkt.is_headphone_single;
+        entry.left.update(pkt.left, pkt.left_charging, now_ms);
+        entry.right.update(pkt.right, pkt.right_charging, now_ms);
+        entry.case.update(pkt.case, pkt.case_charging, now_ms);
+
+        // Очищаем давно пропавших BLE-кандидатов, чтобы карта не росла бесконечно.
+        self.candidates
+            .retain(|_, c| now_ms.saturating_sub(c.last_packet_ms) <= CASE_EXPIRE_MS);
+
+        changed
+    }
+
+    /// Формирует актуальные снимки `DeviceSnapshot` для подключённых AirPods.
+    pub fn snapshots(&mut self, paired: &[PairedAirPods], now_ms: u64) -> Vec<DeviceSnapshot> {
+        let mut out = Vec::new();
+        for dev in paired {
+            if !dev.connected {
+                self.preferred_ble_by_device.remove(&dev.key_id);
+                continue;
+            }
+            if let Some(snap) = self.build_device_snapshot(dev, paired.len(), now_ms) {
+                out.push(snap);
+            }
+        }
+        out
+    }
+
+    fn build_device_snapshot(
+        &mut self,
+        dev: &PairedAirPods,
+        total_paired_count: usize,
+        now_ms: u64,
+    ) -> Option<DeviceSnapshot> {
+        let candidate = self.select_candidate(&dev.key_id, total_paired_count, now_ms);
+
+        if let Some(c) = candidate {
+            let left = c.left.as_part(now_ms, BUD_EXPIRE_MS);
+            let right = c.right.as_part(now_ms, BUD_EXPIRE_MS);
+            let case = c.case.as_part(now_ms, CASE_EXPIRE_MS);
+
+            let mut active_buds = Vec::new();
+            if let Some(p) = left.percent {
+                if left.last_seen_secs * 1000 <= BUD_FRESH_MS || right.percent.is_none() {
+                    active_buds.push(p);
+                }
+            }
+            if let Some(p) = right.percent {
+                if right.last_seen_secs * 1000 <= BUD_FRESH_MS || left.percent.is_none() {
+                    active_buds.push(p);
+                }
+            }
+
+            let ble_percent = active_buds.into_iter().min();
+            let (percent, accuracy, hfp_fallback) = match (ble_percent, dev.hfp_percent) {
+                (Some(p), _) => (Some(p), BatteryAccuracy::CoarseStep10, false),
+                (None, Some(hfp)) => (Some(hfp), BatteryAccuracy::CoarseStep10, true),
+                (None, None) => (case.percent, BatteryAccuracy::CoarseStep10, false),
+            };
+
+            let any_bud_charging = (left.percent.is_some() && left.charging)
+                || (right.percent.is_some() && right.charging)
+                || (left.percent.is_none() && right.percent.is_none() && case.charging);
+
+            let updated_age_secs = now_ms.saturating_sub(c.last_packet_ms) / 1000;
+
+            return Some(DeviceSnapshot {
+                key: format!("airpods:{}", dev.key_id),
+                name: dev.display_name.clone(),
+                kind: if c.is_headphone_single {
+                    DeviceKind::Headset
+                } else {
+                    DeviceKind::Earbuds
+                },
+                connection: if hfp_fallback {
+                    ConnectionKind::Bluetooth
+                } else {
+                    ConnectionKind::BluetoothLe
+                },
+                percent,
+                level_text: None,
+                accuracy,
+                charging: any_bud_charging,
+                asleep: false,
+                connected: true,
+                millivolts: None,
+                updated_age_secs,
+                airpods: (!c.is_headphone_single).then_some(AirPodsDetails {
+                    left,
+                    right,
+                    case,
+                    model_name: c.model_name.clone(),
+                    rssi: c.rssi,
+                    hfp_fallback,
+                }),
+                hidden: false,
+            });
+        }
+
+        dev.hfp_percent.map(|hfp| DeviceSnapshot {
+            key: format!("airpods:{}", dev.key_id),
+            name: dev.display_name.clone(),
+            kind: DeviceKind::Earbuds,
+            connection: ConnectionKind::Bluetooth,
+            percent: Some(hfp),
+            level_text: None,
+            accuracy: BatteryAccuracy::CoarseStep10,
+            charging: false,
+            asleep: false,
+            connected: true,
+            millivolts: None,
+            updated_age_secs: 0,
+            airpods: Some(AirPodsDetails {
+                left: AirPodsPart::default(),
+                right: AirPodsPart::default(),
+                case: AirPodsPart::default(),
+                model_name: "AirPods (HFP)".to_string(),
+                rssi: 0,
+                hfp_fallback: true,
+            }),
+            hidden: false,
+        })
+    }
+
+    fn select_candidate(
+        &mut self,
+        key_id: &str,
+        total_paired_count: usize,
+        now_ms: u64,
+    ) -> Option<BleCandidate> {
+        let mut active: Vec<&BleCandidate> = self
+            .candidates
+            .values()
+            .filter(|c| now_ms.saturating_sub(c.last_packet_ms) <= CASE_EXPIRE_MS)
+            .collect();
+
+        if active.is_empty() {
+            return None;
+        }
+
+        if active.len() == 1 && total_paired_count <= 1 {
+            let chosen = active[0].clone();
+            self.preferred_ble_by_device
+                .insert(key_id.to_string(), chosen.ble_addr);
+            return Some(chosen);
+        }
+
+        if let Some(&preferred_addr) = self.preferred_ble_by_device.get(key_id) {
+            if let Some(c) = active.iter().find(|c| c.ble_addr == preferred_addr) {
+                if now_ms.saturating_sub(c.last_packet_ms) <= BUD_FRESH_MS {
+                    return Some((*c).clone());
+                }
+            }
+        }
+
+        active.retain(|c| now_ms.saturating_sub(c.last_packet_ms) <= AMBIGUITY_WINDOW_MS);
+        active.sort_by_key(|a| std::cmp::Reverse(a.rssi));
+
+        let best = active.first().copied()?;
+        if let Some(second) = active.get(1).copied() {
+            if best.rssi - second.rssi < MIN_RSSI_MARGIN_DBM {
+                if let Some(&pref) = self.preferred_ble_by_device.get(key_id) {
+                    if let Some(c) = self.candidates.get(&pref) {
+                        return Some(c.clone());
+                    }
+                }
+            }
+        }
+
+        let chosen = best.clone();
+        self.preferred_ble_by_device
+            .insert(key_id.to_string(), chosen.ble_addr);
+        Some(chosen)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_packet(
+        model_id: u16,
+        left_broadcast: bool,
+        current_nibble: u8,
+        other_nibble: u8,
+        case_nibble: u8,
+        flags: u8,
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; 27];
+        buf[0] = 0x07;
+        buf[1] = 0x19;
+        buf[2] = 0x01;
+        let le = model_id.to_le_bytes();
+        buf[3] = le[0];
+        buf[4] = le[1];
+        buf[5] = if left_broadcast { 0x20 } else { 0x00 };
+        buf[6] = ((other_nibble & 0x0F) << 4) | (current_nibble & 0x0F);
+        buf[7] = ((flags & 0x0F) << 4) | (case_nibble & 0x0F);
+        buf
+    }
+
+    #[test]
+    fn decode_airpods_pro_packet() {
+        // left_broadcast=true: current (low nibble)=80% charging (flag 0x1), other=30%, case=70% charging (0x4)
+        let data = sample_packet(0x2027, true, 8, 3, 7, 0b0101);
+        let pkt = decode_proximity_packet(&data).expect("должен декодироваться пакет AirPods Pro");
+        assert_eq!(pkt.model_name, "AirPods Pro (2 USB-C)");
+        assert_eq!(pkt.left, Some(80));
+        assert_eq!(pkt.right, Some(30));
+        assert_eq!(pkt.case, Some(70));
+        assert!(pkt.left_charging);
+        assert!(!pkt.right_charging);
+        assert!(pkt.case_charging);
+    }
+
+    #[test]
+    fn decode_right_broadcast_packet() {
+        // left_broadcast=false: вещает правый наушник (current=30%), левый неизвестен (0x0F)
+        let data = sample_packet(0x2027, false, 3, 0x0F, 0x0F, 0);
+        let pkt = decode_proximity_packet(&data).unwrap();
+        assert_eq!(pkt.right, Some(30));
+        assert_eq!(pkt.left, None);
+    }
+
+    #[test]
+    fn tracker_preserves_case_longer_than_buds() {
+        let mut tracker = AirPodsTracker::new();
+        let paired = vec![PairedAirPods {
+            key_id: "F8D3F09EEF3E".to_string(),
+            display_name: "AirPods Pro (Я)".to_string(),
+            address: 0xF8D3F09EEF3E,
+            connected: true,
+            hfp_percent: Some(30),
+        }];
+
+        // t = 0: вещает правый (30%), кейс 80%, левый в кейсе (0x0F)
+        let pkt1 = sample_packet(0x2027, false, 3, 0x0F, 8, 0x00);
+        assert!(tracker.ingest_advertisement(0x112233445566, -55, &pkt1, 1_000));
+
+        // t = 5 мин: закрытый кейс давно замолчал, но его 80% всё ещё сохраняются!
+        let snaps = tracker.snapshots(&paired, 301_000);
+        assert_eq!(snaps.len(), 1);
+        let details = snaps[0].airpods.as_ref().unwrap();
+        assert_eq!(details.right.percent, Some(30));
+        assert_eq!(details.left.percent, None);
+        assert_eq!(details.case.percent, Some(80));
+        assert_eq!(details.case.last_seen_secs, 300);
+
+        // t = 15 мин: правый наушник истёк (TTL 10 мин), но HFP fallback и кейс (TTL 60 мин) работают
+        let snaps_late = tracker.snapshots(&paired, 901_000);
+        let details_late = snaps_late[0].airpods.as_ref().unwrap();
+        assert_eq!(details_late.right.percent, None);
+        assert_eq!(details_late.case.percent, Some(80));
+        assert_eq!(snaps_late[0].percent, Some(30));
+        assert!(details_late.hfp_fallback);
+    }
+
+    #[test]
+    fn rejects_weak_signal_packets() {
+        let mut tracker = AirPodsTracker::new();
+        let pkt = sample_packet(0x200E, true, 9, 9, 9, 0);
+        assert!(!tracker.ingest_advertisement(0xAAAA, -95, &pkt, 100));
+    }
+}

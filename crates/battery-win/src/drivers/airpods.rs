@@ -1,0 +1,277 @@
+//! Обнаружение спаренных Apple AirPods (через AAP GUID + классический Bluetooth) и фоновый BLE-сканер.
+
+use crate::drivers::bluetooth::query_bt_battery_by_name;
+use crate::hid::DevInfoSet;
+use crate::logging::log_line;
+use battery_core::airpods::{AirPodsTracker, PairedAirPods, APPLE_COMPANY_ID};
+use battery_core::DeviceSnapshot;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use windows::core::GUID;
+use windows::Devices::Bluetooth::Advertisement::{
+    BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
+    BluetoothLEScanningMode,
+};
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::Streams::DataReader;
+use windows::Win32::Devices::Bluetooth::{
+    BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
+};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
+    SetupDiGetDevicePropertyW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVINFO_DATA,
+};
+use windows::Win32::Devices::Properties::{DEVPROPTYPE, DEVPROP_TYPE_BOOLEAN};
+use windows::Win32::Foundation::DEVPROPKEY;
+
+const APPLE_AAP_GUID: GUID = GUID::from_u128(0x74EC2172_0BAD_4D01_8F77_997B2BE0722A);
+const K_IS_CONNECTED: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID::from_u128(0x83DA6326_97A6_4088_9453_A1923F573B29),
+    pid: 15,
+};
+
+struct TrackerState {
+    started_at: Instant,
+    tracker: AirPodsTracker,
+}
+
+impl TrackerState {
+    fn now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+}
+
+/// Управляет фоновым BLE-наблюдателем WinRT и связывает рекламу с подключёнными AirPods.
+pub struct AirPodsService {
+    state: Arc<Mutex<TrackerState>>,
+    watcher: Option<BluetoothLEAdvertisementWatcher>,
+}
+
+impl AirPodsService {
+    /// Запускает WinRT `BluetoothLEAdvertisementWatcher` (не требует отдельного фонового опроса).
+    pub fn start(on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let state = Arc::new(Mutex::new(TrackerState {
+            started_at: Instant::now(),
+            tracker: AirPodsTracker::new(),
+        }));
+
+        let watcher = Self::start_watcher(Arc::clone(&state), on_change);
+        Self { state, watcher }
+    }
+
+    fn start_watcher(
+        state: Arc<Mutex<TrackerState>>,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<BluetoothLEAdvertisementWatcher> {
+        let watcher = BluetoothLEAdvertisementWatcher::new().ok()?;
+        let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Active);
+
+        let state_cb = Arc::clone(&state);
+        let handler = TypedEventHandler::<
+            BluetoothLEAdvertisementWatcher,
+            BluetoothLEAdvertisementReceivedEventArgs,
+        >::new(move |_sender, args| {
+            let Some(args) = args.as_ref() else {
+                return Ok(());
+            };
+            let Ok(ble_addr) = args.BluetoothAddress() else {
+                return Ok(());
+            };
+            let rssi = args.RawSignalStrengthInDBm().unwrap_or(-127);
+            let Ok(adv) = args.Advertisement() else {
+                return Ok(());
+            };
+            let Ok(mfg_list) = adv.GetManufacturerDataByCompanyId(APPLE_COMPANY_ID) else {
+                return Ok(());
+            };
+            let count = mfg_list.Size().unwrap_or(0);
+            if count == 0 {
+                return Ok(());
+            }
+
+            let mut changed = false;
+            for i in 0..count {
+                let Ok(section) = mfg_list.GetAt(i) else { continue };
+                let Ok(buf) = section.Data() else { continue };
+                let Ok(len) = buf.Length() else { continue };
+                if len < 16 {
+                    continue;
+                }
+                let Ok(reader) = DataReader::FromBuffer(&buf) else {
+                    continue;
+                };
+                let mut bytes = vec![0u8; len as usize];
+                if reader.ReadBytes(&mut bytes).is_err() {
+                    continue;
+                }
+                if let Ok(mut st) = state_cb.lock() {
+                    let now_ms = st.now_ms();
+                    if st.tracker.ingest_advertisement(ble_addr, rssi, &bytes, now_ms) {
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                on_change();
+            }
+            Ok(())
+        });
+
+        if watcher.Received(&handler).is_err() {
+            return None;
+        }
+
+        if let Err(err) = watcher.Start() {
+            log_line(&format!(
+                "AirPods BLE Active scan не запустился ({err}), пробуем Passive"
+            ));
+            let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Passive);
+            if let Err(err2) = watcher.Start() {
+                log_line(&format!("AirPods BLE watcher не удалось запустить: {err2}"));
+                return None;
+            }
+        }
+        Some(watcher)
+    }
+
+    /// Возвращает актуальные снимки всех подключённых AirPods (BLE + HFP fallback).
+    pub fn snapshot(&self) -> Vec<DeviceSnapshot> {
+        let paired = enumerate_paired_airpods();
+        if paired.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut st) = self.state.lock() else {
+            return Vec::new();
+        };
+        let now_ms = st.now_ms();
+        st.tracker.snapshots(&paired, now_ms)
+    }
+}
+
+impl Drop for AirPodsService {
+    fn drop(&mut self) {
+        if let Some(ref watcher) = self.watcher {
+            let _ = watcher.Stop();
+        }
+    }
+}
+
+/// Собирает список спаренных в Windows устройств Apple AirPods (по AAP GUID) и проверяет подключение.
+fn enumerate_paired_airpods() -> Vec<PairedAirPods> {
+    let mut aap_addrs = BTreeSet::new();
+    let mut conn_addrs = BTreeSet::new();
+
+    if let Ok(di) =
+        unsafe { SetupDiGetClassDevsW(Some(&APPLE_AAP_GUID), None, None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) }
+    {
+        let _guard = DevInfoSet(di);
+        let mut idx = 0u32;
+        loop {
+            let mut dd = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if unsafe { SetupDiEnumDeviceInfo(di, idx, &mut dd) }.is_err() {
+                break;
+            }
+            idx += 1;
+
+            let mut inst_buf = [0u16; 256];
+            if unsafe { SetupDiGetDeviceInstanceIdW(di, &dd, Some(&mut inst_buf), None) }.is_err() {
+                continue;
+            }
+            let len = inst_buf.iter().position(|&c| c == 0).unwrap_or(inst_buf.len());
+            let inst = String::from_utf16_lossy(&inst_buf[..len]);
+            if let Some(pos) = inst.find("DEV_") {
+                if let Some(hex) = inst.get(pos + 4..pos + 16) {
+                    if let Ok(addr) = u64::from_str_radix(hex, 16) {
+                        aap_addrs.insert(addr);
+                        let mut t = DEVPROPTYPE(0);
+                        let mut c_val = 0u8;
+                        if unsafe {
+                            SetupDiGetDevicePropertyW(
+                                di,
+                                &dd,
+                                &K_IS_CONNECTED,
+                                &mut t,
+                                Some(std::slice::from_mut(&mut c_val)),
+                                None,
+                                0,
+                            )
+                        }
+                        .is_ok()
+                            && t == DEVPROP_TYPE_BOOLEAN
+                            && c_val != 0
+                        {
+                            conn_addrs.insert(addr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let hfp_map = query_bt_battery_by_name();
+    let mut result = Vec::new();
+
+    let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+        fReturnAuthenticated: true.into(),
+        fReturnRemembered: true.into(),
+        fReturnConnected: true.into(),
+        fReturnUnknown: false.into(),
+        fIssueInquiry: false.into(),
+        cTimeoutMultiplier: 0,
+        ..Default::default()
+    };
+
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
+
+    let Ok(find_handle) = (unsafe { BluetoothFindFirstDevice(&params, &mut info) }) else {
+        return result;
+    };
+
+    loop {
+        let addr = unsafe { info.Address.Anonymous.ullLong };
+        let name_end = info
+            .szName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szName.len());
+        let name = String::from_utf16_lossy(&info.szName[..name_end])
+            .trim()
+            .to_string();
+
+        let is_airpods = aap_addrs.contains(&addr)
+            || name.to_lowercase().contains("airpods")
+            || name.to_lowercase().contains("beats");
+
+        if is_airpods {
+            let connected = info.fConnected.as_bool() || conn_addrs.contains(&addr);
+            let hfp_percent = hfp_map.get(&name).copied();
+            result.push(PairedAirPods {
+                key_id: format!("{addr:012X}"),
+                display_name: if name.is_empty() {
+                    "AirPods".to_string()
+                } else {
+                    name
+                },
+                address: addr,
+                connected,
+                hfp_percent,
+            });
+        }
+
+        if unsafe { BluetoothFindNextDevice(find_handle, &mut info) }.is_err() {
+            break;
+        }
+    }
+
+    let _ = unsafe { BluetoothFindDeviceClose(find_handle) };
+    result
+}
