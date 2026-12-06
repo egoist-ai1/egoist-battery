@@ -1,28 +1,30 @@
-//! Холст Direct2D + DirectWrite поверх 32-битного premultiplied ARGB DIB-сегмента.
+//! Программный Direct2D + DirectWrite (D2D1_RENDER_TARGET_TYPE_SOFTWARE).
 //!
-//! Обеспечивает аппаратный grayscale-антиалиасинг текста, автоматическое обрезание длинных строк
-//! с многоточием (`SetTrimming`) и жёсткий `CLIP`, исключая любые наложения текста.
+//! Отказ от D3D11/GPU-рендеринга полностью исключает загрузку видеодрайверов (>30 МБ RAM),
+//! а раздельные режимы `new_opaque` (ClearType) и `new_transparent` (Grayscale) дают чёткий текст.
 
 use std::ffi::c_void;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
-    IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_GDI_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
@@ -67,8 +69,6 @@ pub struct D2DContext {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     round_stroke: Option<ID2D1StrokeStyle>,
-    has_segoe_var_disp: bool,
-    has_segoe_var_text: bool,
 }
 
 impl D2DContext {
@@ -85,50 +85,19 @@ impl D2DContext {
         };
         let round_stroke = unsafe { factory.CreateStrokeStyle(&stroke_props, None) }.ok();
 
-        let has_segoe_var_disp = Self::font_exists(&dwrite, "Segoe UI Variable Display");
-        let has_segoe_var_text = Self::font_exists(&dwrite, "Segoe UI Variable Text");
-
         Ok(Self {
             factory,
             dwrite,
             round_stroke,
-            has_segoe_var_disp,
-            has_segoe_var_text,
         })
     }
 
-    fn font_exists(dwrite: &IDWriteFactory, family: &str) -> bool {
-        let mut coll: Option<IDWriteFontCollection> = None;
-        if unsafe { dwrite.GetSystemFontCollection(&mut coll, false) }.is_err() {
-            return false;
-        }
-        let Some(coll) = coll else {
-            return false;
-        };
-        let mut idx = 0u32;
-        let mut exists = windows::core::BOOL(0);
-        let wide = HSTRING::from(family);
-        if unsafe { coll.FindFamilyName(&wide, &mut idx, &mut exists) }.is_ok() {
-            exists.as_bool()
-        } else {
-            false
-        }
-    }
-
     pub fn display_font_family(&self) -> &'static str {
-        if self.has_segoe_var_disp {
-            "Segoe UI Variable Display"
-        } else {
-            "Segoe UI"
-        }
+        "Segoe UI Variable Display"
     }
 
     pub fn ui_font_family(&self) -> &'static str {
-        if self.has_segoe_var_text {
-            "Segoe UI Variable Text"
-        } else {
-            "Segoe UI"
-        }
+        "Segoe UI Variable Text"
     }
 
     /// Создаёт `IDWriteTextFormat` с обрезанием по символам (`…`) и без переноса строк.
@@ -201,7 +170,7 @@ impl D2DContext {
     }
 }
 
-/// 32-битный DIB-холст, привязанный к `ID2D1DCRenderTarget`.
+/// 32-битный DIB-холст, привязанный к программному `ID2D1DCRenderTarget`.
 pub struct Surface {
     pub width: i32,
     pub height: i32,
@@ -214,7 +183,35 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub fn new(ctx: &D2DContext, width: i32, height: i32) -> windows::core::Result<Self> {
+    /// Непрозрачный холст с ClearType для `TooltipWindow` и `FlyoutWindow`.
+    pub fn new_opaque(ctx: &D2DContext, width: i32, height: i32) -> windows::core::Result<Self> {
+        Self::new_with_mode(
+            ctx,
+            width,
+            height,
+            D2D1_ALPHA_MODE_IGNORE,
+            D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+        )
+    }
+
+    /// Прозрачный холст с premultiplied альфой для виджета панели задач и значка трея.
+    pub fn new_transparent(ctx: &D2DContext, width: i32, height: i32) -> windows::core::Result<Self> {
+        Self::new_with_mode(
+            ctx,
+            width,
+            height,
+            D2D1_ALPHA_MODE_PREMULTIPLIED,
+            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+        )
+    }
+
+    fn new_with_mode(
+        ctx: &D2DContext,
+        width: i32,
+        height: i32,
+        alpha_mode: D2D1_ALPHA_MODE,
+        text_aa: D2D1_TEXT_ANTIALIAS_MODE,
+    ) -> windows::core::Result<Self> {
         let w = width.max(1);
         let h = height.max(1);
 
@@ -242,10 +239,10 @@ impl Surface {
         }
 
         let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                alphaMode: alpha_mode,
             },
             dpiX: 96.0,
             dpiY: 96.0,
@@ -261,7 +258,7 @@ impl Surface {
         unsafe {
             rt.BindDC(hdc, &rc)?;
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt.SetTextAntialiasMode(text_aa);
         }
 
         Ok(Self {
@@ -290,7 +287,7 @@ impl Surface {
         }
     }
 
-    /// Делает буфер минимально кликабельным (alpha >= 1) без визуального следа.
+    /// Делает прозрачный буфер кликабельным (alpha >= 1) без визуального следа.
     pub fn ensure_hit_testable(&mut self) {
         let count = (self.width as usize) * (self.height as usize);
         let px = unsafe { std::slice::from_raw_parts_mut(self.bits.cast::<u32>(), count) };
@@ -366,8 +363,8 @@ impl Surface {
                     fmt,
                     &snapped,
                     &br,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                    DWRITE_MEASURING_MODE_NATURAL,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_GDI_NATURAL,
                 );
             }
         }

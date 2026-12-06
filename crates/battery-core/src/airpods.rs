@@ -16,6 +16,7 @@ const PACKET_LEN_PROXIMITY: u8 = 0x19;
 const MIN_PACKET_LEN: usize = 27;
 const MIN_RSSI_DBM: i16 = -85;
 const BUD_FRESH_MS: u64 = 90_000;
+const BUD_ABSENT_CLEAR_MS: u64 = 4_000;
 const BUD_EXPIRE_MS: u64 = 600_000;
 const CASE_EXPIRE_MS: u64 = 3_600_000;
 const AMBIGUITY_WINDOW_MS: u64 = 15_000;
@@ -131,15 +132,43 @@ struct CachedComponent {
     percent: Option<u8>,
     charging: bool,
     updated_ms: u64,
+    missing_since_ms: Option<u64>,
 }
 
 impl CachedComponent {
-    fn update(&mut self, percent: Option<u8>, charging: bool, now_ms: u64) {
+    fn update_bud(&mut self, percent: Option<u8>, charging: bool, other_present: bool, now_ms: u64) -> bool {
         if let Some(p) = percent {
+            let changed = self.percent != Some(p) || self.charging != charging;
             self.percent = Some(p);
             self.charging = charging;
             self.updated_ms = now_ms;
+            self.missing_since_ms = None;
+            return changed;
         }
+
+        // Если второй наушник активно вещает, а этот пропал дольше чем на 4 с — значит он убран в кейс.
+        if other_present && self.percent.is_some() {
+            let start = *self.missing_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(start) >= BUD_ABSENT_CLEAR_MS {
+                self.percent = None;
+                self.charging = false;
+                self.missing_since_ms = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn update_case(&mut self, percent: Option<u8>, charging: bool, now_ms: u64) -> bool {
+        if let Some(p) = percent {
+            let changed = self.percent != Some(p) || self.charging != charging;
+            self.percent = Some(p);
+            self.charging = charging;
+            self.updated_ms = now_ms;
+            self.missing_since_ms = None;
+            return changed;
+        }
+        false
     }
 
     fn as_part(&self, now_ms: u64, ttl_ms: u64) -> AirPodsPart {
@@ -210,23 +239,21 @@ impl AirPodsTracker {
             case: CachedComponent::default(),
         });
 
-        let changed = (pkt.left.is_some()
-            && (entry.left.percent != pkt.left || entry.left.charging != pkt.left_charging))
-            || (pkt.right.is_some()
-                && (entry.right.percent != pkt.right
-                    || entry.right.charging != pkt.right_charging))
-            || (pkt.case.is_some()
-                && (entry.case.percent != pkt.case || entry.case.charging != pkt.case_charging))
-            || entry.model_id != pkt.model_id;
-
+        let model_changed = entry.model_id != pkt.model_id;
         entry.rssi = rssi;
         entry.last_packet_ms = now_ms;
         entry.model_id = pkt.model_id;
         entry.model_name = pkt.model_name.to_string();
         entry.is_headphone_single = pkt.is_headphone_single;
-        entry.left.update(pkt.left, pkt.left_charging, now_ms);
-        entry.right.update(pkt.right, pkt.right_charging, now_ms);
-        entry.case.update(pkt.case, pkt.case_charging, now_ms);
+
+        let left_changed = entry
+            .left
+            .update_bud(pkt.left, pkt.left_charging, pkt.right.is_some(), now_ms);
+        let right_changed = entry
+            .right
+            .update_bud(pkt.right, pkt.right_charging, pkt.left.is_some(), now_ms);
+        let case_changed = entry.case.update_case(pkt.case, pkt.case_charging, now_ms);
+        let changed = model_changed || left_changed || right_changed || case_changed;
 
         // Очищаем давно пропавших BLE-кандидатов, чтобы карта не росла бесконечно.
         self.candidates
@@ -484,5 +511,59 @@ mod tests {
         let mut tracker = AirPodsTracker::new();
         let pkt = sample_packet(0x200E, true, 9, 9, 9, 0);
         assert!(!tracker.ingest_advertisement(0xAAAA, -95, &pkt, 100));
+    }
+
+    #[test]
+    fn switching_left_and_right_bud_updates_immediately() {
+        let mut tracker = AirPodsTracker::new();
+        let paired = vec![PairedAirPods {
+            key_id: "F8D3F09EEF3E".to_string(),
+            display_name: "AirPods Pro (Я)".to_string(),
+            address: 0xF8D3F09EEF3E,
+            connected: true,
+            hfp_percent: None,
+        }];
+
+        // Был надет правый наушник (20%)
+        let right_only = sample_packet(0x2027, false, 2, 0x0F, 0x0F, 0);
+        assert!(tracker.ingest_advertisement(0x1122, -52, &right_only, 1_000));
+
+        // Владелец поменял на левый (80%): первый пакет фиксирует пропажу правого
+        let left_only_1 = sample_packet(0x2027, true, 8, 0x0F, 0x0F, 0);
+        assert!(tracker.ingest_advertisement(0x1122, -52, &left_only_1, 2_000));
+
+        // Через >4 секунды правый должен автоматически сброситься (убран в кейс), остаётся только левый 80%!
+        let left_only_2 = sample_packet(0x2027, true, 8, 0x0F, 0x0F, 0);
+        assert!(tracker.ingest_advertisement(0x1122, -52, &left_only_2, 6_500));
+
+        let snaps = tracker.snapshots(&paired, 6_600);
+        let ap = snaps[0].airpods.as_ref().unwrap();
+        assert_eq!(ap.left.percent, Some(80));
+        assert_eq!(ap.right.percent, None);
+        assert_eq!(snaps[0].percent, Some(80));
+    }
+
+    #[test]
+    fn opening_case_updates_case_immediately() {
+        let mut tracker = AirPodsTracker::new();
+        let paired = vec![PairedAirPods {
+            key_id: "F8D3F09EEF3E".to_string(),
+            display_name: "AirPods Pro (Я)".to_string(),
+            address: 0xF8D3F09EEF3E,
+            connected: true,
+            hfp_percent: None,
+        }];
+
+        let closed_case = sample_packet(0x2027, false, 2, 0x0F, 0x0F, 0);
+        assert!(tracker.ingest_advertisement(0x1122, -55, &closed_case, 1_000));
+        assert_eq!(tracker.snapshots(&paired, 1_100)[0].airpods.as_ref().unwrap().case.percent, None);
+
+        // Открыли кейс -> сразу показался заряд кейса 70% с зарядкой
+        let opened_case = sample_packet(0x2027, false, 2, 0x0F, 7, 0b0100);
+        assert!(tracker.ingest_advertisement(0x1122, -55, &opened_case, 2_000));
+        let snaps = tracker.snapshots(&paired, 2_100);
+        let case = &snaps[0].airpods.as_ref().unwrap().case;
+        assert_eq!(case.percent, Some(70));
+        assert!(case.charging);
     }
 }

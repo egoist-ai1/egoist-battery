@@ -231,7 +231,7 @@ fn px(v: f32, dpi: u32) -> f32 {
 
 fn row_height(d: &DeviceSnapshot, dpi: u32) -> f32 {
     if d.airpods.is_some() {
-        px(78.0, dpi)
+        px(94.0, dpi)
     } else {
         px(48.0, dpi)
     }
@@ -294,7 +294,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
 
     st.zones.clear();
 
-    if let Ok(surf) = Surface::new(&st.d2d, w, h) {
+    if let Ok(surf) = Surface::new_opaque(&st.d2d, w, h) {
         surf.begin(BG_SURFACE);
 
         let pad_x = px(14.0, dpi);
@@ -307,7 +307,8 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
         let fmt_name = st.d2d.text_format(ui, px(12.5, dpi), Weight::SemiBold, TextAlign::Left).ok();
         let fmt_meta = st.d2d.text_format(ui, px(10.5, dpi), Weight::Regular, TextAlign::Left).ok();
         let fmt_pct = st.d2d.text_format(disp, px(14.5, dpi), Weight::SemiBold, TextAlign::Right).ok();
-        let fmt_chip = st.d2d.text_format(ui, px(10.5, dpi), Weight::Medium, TextAlign::Center).ok();
+        let fmt_chip_lbl = st.d2d.text_format(ui, px(10.0, dpi), Weight::Regular, TextAlign::Center).ok();
+        let fmt_chip_val = st.d2d.text_format(ui, px(11.5, dpi), Weight::SemiBold, TextAlign::Center).ok();
         let fmt_btn = st.d2d.text_format(ui, px(11.0, dpi), Weight::Medium, TextAlign::Center).ok();
 
         // Шапка
@@ -565,15 +566,20 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                     }
                 }
 
-                // Компактная строка AirPods Л / П / Кейс (плоские плашки без обводок)
+                // Компактная 2-строчная сетка AirPods: Левый / Правый / Кейс
                 if let Some(ref ap) = d.airpods {
                     let chip_top = bar_rect.bottom + px(8.0, dpi);
-                    let chip_bottom = chip_top + px(22.0, dpi);
+                    let chip_h = px(38.0, dpi);
+                    let chip_bottom = chip_top + chip_h;
                     let inner_w = w as f32 - pad_x * 2.0;
                     let chip_gap = px(6.0, dpi);
                     let chip_w = (inner_w - chip_gap * 2.0) / 3.0;
 
-                    let items = [("Л", &ap.left, false), ("П", &ap.right, false), ("Кейс", &ap.case, true)];
+                    let items = [
+                        ("Левый", &ap.left, false),
+                        ("Правый", &ap.right, false),
+                        ("Кейс", &ap.case, true),
+                    ];
                     for (idx_p, (label, part, is_case)) in items.iter().enumerate() {
                         let cl = pad_x + (chip_w + chip_gap) * idx_p as f32;
                         let cr_rect = D2D_RECT_F {
@@ -582,24 +588,58 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                             right: cl + chip_w,
                             bottom: chip_bottom,
                         };
-                        surf.fill_rounded_rect(cr_rect, px(5.0, dpi), BG_CHIP);
+                        surf.fill_rounded_rect(cr_rect, px(6.0, dpi), BG_CHIP);
 
-                        let (txt, col) = match part.percent {
-                            Some(p) if part.charging => (format!("{label} {p}% ⚡"), LIME),
+                        if let Some(ref fl) = fmt_chip_lbl {
+                            surf.draw_text(
+                                label,
+                                fl,
+                                D2D_RECT_F {
+                                    left: cr_rect.left + px(4.0, dpi),
+                                    top: cr_rect.top + px(3.0, dpi),
+                                    right: cr_rect.right - px(4.0, dpi),
+                                    bottom: cr_rect.top + px(16.0, dpi),
+                                },
+                                TEXT_MUTED,
+                            );
+                        }
+
+                        let (val_txt, val_col) = match part.percent {
                             Some(p) if *is_case && part.last_seen_secs >= 60 => {
-                                (format!("{label} {p}% · {}м", part.last_seen_secs / 60), TEXT_PRIMARY)
+                                (format!("{p}% · {}м", part.last_seen_secs / 60), TEXT_SECONDARY)
                             }
+                            Some(p) if part.charging => (format!("{p}%"), LIME),
                             Some(p) if p <= st.config.low_battery_threshold => {
-                                (format!("{label} {p}%"), RED)
+                                (format!("{p}%"), RED)
                             }
-                            Some(p) => (format!("{label} {p}%"), TEXT_PRIMARY),
+                            Some(p) => (format!("{p}%"), TEXT_PRIMARY),
                             None => (
-                                if *is_case { format!("{label} —") } else { format!("{label} кейс") },
+                                if *is_case { "откройте" } else { "в кейсе" }.to_string(),
                                 TEXT_MUTED,
                             ),
                         };
-                        if let Some(ref fc) = fmt_chip {
-                            surf.draw_text(&txt, fc, cr_rect, col);
+
+                        let val_rect = D2D_RECT_F {
+                            left: cr_rect.left + px(4.0, dpi),
+                            top: cr_rect.top + px(16.0, dpi),
+                            right: cr_rect.right - px(4.0, dpi),
+                            bottom: cr_rect.bottom - px(3.0, dpi),
+                        };
+                        if let Some(ref fv) = fmt_chip_val {
+                            surf.draw_text(&val_txt, fv, val_rect, val_col);
+                        }
+                        if part.percent.is_some() && part.charging {
+                            draw_bolt(
+                                &st.d2d,
+                                &surf,
+                                D2D_RECT_F {
+                                    left: cr_rect.right - px(14.0, dpi),
+                                    top: cr_rect.top + px(6.0, dpi),
+                                    right: cr_rect.right - px(6.0, dpi),
+                                    bottom: cr_rect.top + px(14.0, dpi),
+                                },
+                                LIME,
+                            );
                         }
                     }
                 }

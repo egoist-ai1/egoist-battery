@@ -31,33 +31,45 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetTimer, SetWindowLongPtrW,
-    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, MSG,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_APP, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE,
-    WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSEXW,
+    RegisterClassExW, RegisterDeviceNotificationW, RegisterWindowMessageW, SendMessageW,
+    SetTimer, SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification, CREATESTRUCTW,
+    DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_ALL_INTERFACE_CLASSES,
+    DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, GWLP_USERDATA, HDEVNOTIFY,
+    HICON, ICON_BIG, ICON_SMALL, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
 };
 
 const WM_RESULTS: u32 = WM_APP + 1;
-const WM_WIDGET_CLICK: u32 = WM_APP + 2;
-const WM_WIDGET_HOVER: u32 = WM_APP + 3;
-const WM_WIDGET_LEAVE: u32 = WM_APP + 4;
-const WM_FLYOUT_ACTION: u32 = WM_APP + 5;
-const WM_TRAY_CALLBACK: u32 = WM_APP + 6;
+const WM_AIRPODS_UPDATE: u32 = WM_APP + 2;
+const WM_WIDGET_CLICK: u32 = WM_APP + 3;
+const WM_WIDGET_HOVER: u32 = WM_APP + 4;
+const WM_WIDGET_LEAVE: u32 = WM_APP + 5;
+const WM_FLYOUT_ACTION: u32 = WM_APP + 6;
+const WM_TRAY_CALLBACK: u32 = WM_APP + 7;
 
 const TIMER_REPOSITION_ID: usize = 1;
 const TIMER_DEBOUNCE_REFRESH_ID: usize = 2;
+const TIMER_TRIM_RAM_ID: usize = 3;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 const HOST_CLASS_NAME: windows::core::PCWSTR = w!("EgoistBattery_Host");
+
+fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
 
 fn write_cli_line(text: &str) {
     let has_std = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }
@@ -207,18 +219,55 @@ struct AppState {
     hwnd: HWND,
     d2d: Rc<D2DContext>,
     config: AppConfig,
+    airpods_devices: Vec<DeviceSnapshot>,
+    other_devices: Vec<DeviceSnapshot>,
     devices: Vec<DeviceSnapshot>,
-    latest_inbox: Arc<Mutex<Option<Vec<DeviceSnapshot>>>>,
+    airpods_inbox: Arc<Mutex<Option<Vec<DeviceSnapshot>>>>,
+    others_inbox: Arc<Mutex<Option<Vec<DeviceSnapshot>>>>,
     widget: Option<TaskbarWidget>,
     tooltip: Option<TooltipWindow>,
     flyout: Option<FlyoutWindow>,
     tray: TrayController,
     service: Option<BatteryService>,
+    dev_notify: Option<HDEVNOTIFY>,
     app_icon: Option<HICON>,
     light_theme: bool,
+    last_log_sig: String,
 }
 
 impl AppState {
+    fn rebuild_merged_devices(&mut self) {
+        let mut merged = Vec::with_capacity(self.airpods_devices.len() + self.other_devices.len());
+        merged.extend(self.airpods_devices.iter().cloned());
+        merged.extend(self.other_devices.iter().cloned());
+        merged.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let sig: Vec<String> = merged
+            .iter()
+            .map(|d| {
+                if let Some(ref ap) = d.airpods {
+                    format!(
+                        "{}={}(L:{:?},R:{:?},C:{:?})",
+                        d.name,
+                        d.short_percent_text(),
+                        ap.left.percent,
+                        ap.right.percent,
+                        ap.case.percent
+                    )
+                } else {
+                    format!("{}={}", d.name, d.short_percent_text())
+                }
+            })
+            .collect();
+        let joined = sig.join(", ");
+        if joined != self.last_log_sig {
+            self.last_log_sig = joined.clone();
+            log_line(&format!("Устройства ({}): {joined}", merged.len()));
+        }
+
+        self.devices = merged;
+    }
+
     fn sync_ui(&mut self) {
         for d in &mut self.devices {
             d.hidden = self.config.hidden_keys.contains(&d.key);
@@ -287,28 +336,49 @@ impl AppState {
         if let Some(ref tip) = self.tooltip {
             tip.hide();
         }
-        let Some(ref flyout) = self.flyout else {
-            return;
+        let (is_vis, just_closed) = match self.flyout {
+            Some(ref f) => (f.is_visible(), f.just_closed()),
+            None => return,
         };
-        if flyout.is_visible() {
-            flyout.hide();
+        if is_vis {
+            if let Some(ref f) = self.flyout {
+                f.hide();
+            }
+            trim_working_set();
             return;
         }
-        if flyout.just_closed() {
+        if just_closed {
             return;
         }
 
+        if let Some(fresh_ap) = self.service.as_ref().map(BatteryService::airpods_snapshot) {
+            if !fresh_ap.is_empty() || !self.airpods_devices.is_empty() {
+                self.airpods_devices = fresh_ap;
+                self.rebuild_merged_devices();
+                self.sync_ui();
+            }
+        }
         if let Some(ref svc) = self.service {
             svc.request_refresh();
         }
+
         let anchor = self.anchor_rect(from_tray);
         let dpi = self.current_dpi();
-        flyout.show(anchor, &self.devices, &self.config, autostart::is_enabled(), dpi);
+        if let Some(ref flyout) = self.flyout {
+            flyout.show(anchor, &self.devices, &self.config, autostart::is_enabled(), dpi);
+        }
     }
 
-    fn show_tooltip(&self) {
+    fn show_tooltip(&mut self) {
         if self.flyout.as_ref().is_some_and(FlyoutWindow::is_visible) {
             return;
+        }
+        if let Some(fresh_ap) = self.service.as_ref().map(BatteryService::airpods_snapshot) {
+            if fresh_ap != self.airpods_devices {
+                self.airpods_devices = fresh_ap;
+                self.rebuild_merged_devices();
+                self.sync_ui();
+            }
         }
         let Some(ref tip) = self.tooltip else {
             return;
@@ -372,6 +442,11 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
+        if let Some(notify) = self.dev_notify.take() {
+            unsafe {
+                let _ = UnregisterDeviceNotification(notify);
+            }
+        }
         self.service = None;
         self.widget = None;
         self.tooltip = None;
@@ -383,6 +458,22 @@ impl Drop for AppState {
             }
         }
     }
+}
+
+fn register_all_device_notifications(hwnd: HWND) -> Option<HDEVNOTIFY> {
+    let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+        dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+        dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterDeviceNotificationW(
+            hwnd.into(),
+            std::ptr::from_ref(&filter).cast::<c_void>(),
+            DEVICE_NOTIFY_WINDOW_HANDLE | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES,
+        )
+    }
+    .ok()
 }
 
 fn main() {
@@ -434,22 +525,29 @@ fn main() {
     let light_theme = read_system_light_taskbar();
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_CREATED_MSG.store(taskbar_created_msg, Ordering::Relaxed);
-    let latest_inbox: Arc<Mutex<Option<Vec<DeviceSnapshot>>>> = Arc::new(Mutex::new(None));
+
+    let airpods_inbox: Arc<Mutex<Option<Vec<DeviceSnapshot>>>> = Arc::new(Mutex::new(None));
+    let others_inbox: Arc<Mutex<Option<Vec<DeviceSnapshot>>>> = Arc::new(Mutex::new(None));
     let app_icon = build_app_icon(&d2d);
 
     let state = Box::new(RefCell::new(AppState {
         hwnd: HWND::default(),
         d2d: Rc::clone(&d2d),
         config,
+        airpods_devices: Vec::new(),
+        other_devices: Vec::new(),
         devices: Vec::new(),
-        latest_inbox: Arc::clone(&latest_inbox),
+        airpods_inbox: Arc::clone(&airpods_inbox),
+        others_inbox: Arc::clone(&others_inbox),
         widget: None,
         tooltip: None,
         flyout: None,
         tray: TrayController::new(HWND::default(), WM_TRAY_CALLBACK),
         service: None,
+        dev_notify: None,
         app_icon,
         light_theme,
+        last_log_sig: String::new(),
     }));
 
     let state_ptr = Box::into_raw(state);
@@ -495,6 +593,7 @@ fn main() {
         let mut st = unsafe { &*state_ptr }.borrow_mut();
         st.hwnd = hwnd;
         st.tray = TrayController::new(hwnd, WM_TRAY_CALLBACK);
+        st.dev_notify = register_all_device_notifications(hwnd);
         st.current_dpi()
     };
 
@@ -507,13 +606,23 @@ fn main() {
         st.flyout = flyout;
         st.sync_ui();
 
-        let inbox_cb = Arc::clone(&latest_inbox);
         let hwnd_raw = hwnd.0 as usize;
+        let ap_cb = Arc::clone(&airpods_inbox);
+        let ot_cb = Arc::clone(&others_inbox);
+
         st.service = Some(BatteryService::start(
             poll_secs,
-            Arc::new(move |snaps| {
-                if let Ok(mut guard) = inbox_cb.lock() {
-                    *guard = Some(snaps);
+            Arc::new(move |ap| {
+                if let Ok(mut guard) = ap_cb.lock() {
+                    *guard = Some(ap);
+                }
+                let target = HWND(hwnd_raw as *mut c_void);
+                let _ =
+                    unsafe { PostMessageW(Some(target), WM_AIRPODS_UPDATE, WPARAM(0), LPARAM(0)) };
+            }),
+            Arc::new(move |others| {
+                if let Ok(mut guard) = ot_cb.lock() {
+                    *guard = Some(others);
                 }
                 let target = HWND(hwnd_raw as *mut c_void);
                 let _ = unsafe { PostMessageW(Some(target), WM_RESULTS, WPARAM(0), LPARAM(0)) };
@@ -523,10 +632,12 @@ fn main() {
 
     unsafe {
         SetTimer(Some(hwnd), TIMER_REPOSITION_ID, 1000, None);
+        SetTimer(Some(hwnd), TIMER_TRIM_RAM_ID, 60_000, None);
     }
+    trim_working_set();
 
     log_line(&format!(
-        "Egoist Battery v{} запущен",
+        "Egoist Battery v{} запущен (Software Direct2D)",
         env!("CARGO_PKG_VERSION")
     ));
 
@@ -539,6 +650,7 @@ fn main() {
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_REPOSITION_ID);
         let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID);
+        let _ = KillTimer(Some(hwnd), TIMER_TRIM_RAM_ID);
         drop(Box::from_raw(state_ptr));
         CoUninitialize();
     }
@@ -573,18 +685,22 @@ unsafe extern "system" fn host_wnd_proc(
     }
 
     match msg {
+        WM_AIRPODS_UPDATE => {
+            let mut st = cell.borrow_mut();
+            let next = st.airpods_inbox.lock().ok().and_then(|mut g| g.take());
+            if let Some(ap) = next {
+                st.airpods_devices = ap;
+                st.rebuild_merged_devices();
+                st.sync_ui();
+            }
+            LRESULT(0)
+        }
         WM_RESULTS => {
             let mut st = cell.borrow_mut();
-            let next = st.latest_inbox.lock().ok().and_then(|mut g| g.take());
-            if let Some(devs) = next {
-                if devs.len() != st.devices.len() {
-                    let summary: Vec<String> = devs
-                        .iter()
-                        .map(|d| format!("{}={}", d.name, d.short_percent_text()))
-                        .collect();
-                    log_line(&format!("Обновлены устройства ({}): {}", devs.len(), summary.join(", ")));
-                }
-                st.devices = devs;
+            let next = st.others_inbox.lock().ok().and_then(|mut g| g.take());
+            if let Some(others) = next {
+                st.other_devices = others;
+                st.rebuild_merged_devices();
                 st.sync_ui();
             }
             LRESULT(0)
@@ -594,7 +710,7 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_WIDGET_HOVER => {
-            cell.borrow().show_tooltip();
+            cell.borrow_mut().show_tooltip();
             LRESULT(0)
         }
         WM_WIDGET_LEAVE => {
@@ -615,6 +731,10 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
+            if wp.0 == TIMER_TRIM_RAM_ID {
+                trim_working_set();
+                return LRESULT(0);
+            }
             let mut st = cell.borrow_mut();
             if wp.0 == TIMER_REPOSITION_ID {
                 let want_widget = st.config.display_mode == DisplayMode::TaskbarWidget;
@@ -635,8 +755,9 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_DEVICECHANGE => {
-            SetTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID, 700, None);
-            LRESULT(0)
+            // Быстрый отклик (350 мс) на подключение/отключение USB, BT, HID и ресиверов.
+            SetTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID, 350, None);
+            LRESULT(1)
         }
         WM_POWERBROADCAST => {
             let ev = wp.0 as u32;
@@ -645,7 +766,7 @@ unsafe extern "system" fn host_wnd_proc(
                     svc.request_refresh();
                 }
             }
-            LRESULT(0)
+            LRESULT(1)
         }
         WM_SETTINGCHANGE => {
             let light = read_system_light_taskbar();

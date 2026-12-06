@@ -17,7 +17,7 @@ use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::Bluetooth::{
     BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
-    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, HBLUETOOTH_DEVICE_FIND,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
@@ -158,6 +158,16 @@ impl Drop for AirPodsService {
     }
 }
 
+struct BtFindGuard(HBLUETOOTH_DEVICE_FIND);
+
+impl Drop for BtFindGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = BluetoothFindDeviceClose(self.0);
+        }
+    }
+}
+
 /// Собирает список спаренных в Windows устройств Apple AirPods (по AAP GUID) и проверяет подключение.
 fn enumerate_paired_airpods() -> Vec<PairedAirPods> {
     let mut aap_addrs = BTreeSet::new();
@@ -235,6 +245,7 @@ fn enumerate_paired_airpods() -> Vec<PairedAirPods> {
     let Ok(find_handle) = (unsafe { BluetoothFindFirstDevice(&params, &mut info) }) else {
         return result;
     };
+    let _find_guard = BtFindGuard(find_handle);
 
     loop {
         let addr = unsafe { info.Address.Anonymous.ullLong };
@@ -272,6 +283,5 @@ fn enumerate_paired_airpods() -> Vec<PairedAirPods> {
         }
     }
 
-    let _ = unsafe { BluetoothFindDeviceClose(find_handle) };
     result
 }

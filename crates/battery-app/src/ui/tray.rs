@@ -28,7 +28,7 @@ pub fn build_tray_icon(
     percent: Option<u8>,
     tone: BatteryTone,
 ) -> Option<HICON> {
-    let surf = Surface::new(d2d, 32, 32).ok()?;
+    let surf = Surface::new_transparent(d2d, 32, 32).ok()?;
     surf.begin(rgba(0, 0, 0, 0.0));
 
     let col = tone_color_dark(tone);
@@ -79,7 +79,7 @@ pub fn build_tray_icon(
 
 /// Генерирует фирменную 64×64 иконку приложения Egoist Battery для окон/панели задач Alt+Tab.
 pub fn build_app_icon(d2d: &D2DContext) -> Option<HICON> {
-    let surf = Surface::new(d2d, 64, 64).ok()?;
+    let surf = Surface::new_transparent(d2d, 64, 64).ok()?;
     surf.begin(rgba(0, 0, 0, 0.0));
     surf.fill_rounded_rect(
         D2D_RECT_F {

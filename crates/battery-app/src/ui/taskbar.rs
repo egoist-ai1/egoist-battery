@@ -51,6 +51,7 @@ struct TaskbarState {
     last_tray_rect: RECT,
     last_bar_rect: RECT,
     last_pos_width: i32,
+    last_render_key: String,
 }
 
 pub struct TaskbarWidget {
@@ -146,6 +147,7 @@ impl TaskbarWidget {
             last_tray_rect: RECT::default(),
             last_bar_rect: RECT::default(),
             last_pos_width: -1,
+            last_render_key: String::new(),
         }));
 
         let hwnd = match unsafe {
@@ -281,6 +283,17 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
     };
     st.last_dpi = dpi;
 
+    let mut render_key = format!("dpi={dpi};h={bar_h};hov={};lt={};low={};", st.hover, st.light_theme, st.low_threshold);
+    for d in &st.items {
+        render_key.push_str(&format!(
+            "{}={:?}:{}:{}:{};",
+            d.key, d.percent, d.charging, d.asleep, d.updated_age_secs > 180
+        ));
+    }
+    if render_key == st.last_render_key {
+        return true;
+    }
+
     let pad_x = px(7.0, dpi);
     let icon_sz = px(14.5, dpi);
     let icon_gap = px(4.5, dpi);
@@ -322,7 +335,7 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
     }
 
     let w_px = (total_w.ceil() as i32).max(24);
-    let Ok(mut surf) = Surface::new(&st.d2d, w_px, bar_h) else {
+    let Ok(mut surf) = Surface::new_transparent(&st.d2d, w_px, bar_h) else {
         return false;
     };
 
@@ -444,6 +457,9 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
     st.width_px = w_px;
     st.height_px = bar_h;
     st.last_pos_width = -1;
+    if ok.is_ok() {
+        st.last_render_key = render_key;
+    }
     ok.is_ok()
 }
 

@@ -86,14 +86,33 @@ fn poll_wgi(ctx: &mut PollContext) -> usize {
 }
 
 pub fn poll_xbox(ctx: &mut PollContext) {
-    let bt_xbox = ctx.has_bluetooth_device_named("Xbox");
-    let precise = if bt_xbox { 0 } else { poll_wgi(ctx) };
-
-    for user in 0..4u32 {
+    let mut xinput_active = [false; 4];
+    let mut any_xinput = false;
+    for (user, slot) in xinput_active.iter_mut().enumerate() {
         let mut st = XINPUT_STATE::default();
-        if unsafe { XInputGetState(user, &mut st) } != 0 {
+        if unsafe { XInputGetState(user as u32, &mut st) } == 0 {
+            *slot = true;
+            any_xinput = true;
+        }
+    }
+
+    let bt_xbox = ctx.has_bluetooth_device_named("Xbox");
+    // Не загружаем WinRT Gaming.Input, если в системе нет ни контроллера Microsoft (VID 045E), ни XInput.
+    let precise = if !bt_xbox && (any_xinput || ctx.has_vendor(MICROSOFT_VID)) {
+        poll_wgi(ctx)
+    } else {
+        0
+    };
+
+    if !any_xinput {
+        return;
+    }
+
+    for (user, active) in xinput_active.into_iter().enumerate() {
+        if !active {
             continue;
         }
+        let user = user as u32;
 
         for dev_type in [BATTERY_DEVTYPE_GAMEPAD, BATTERY_DEVTYPE_HEADSET] {
             if dev_type == BATTERY_DEVTYPE_GAMEPAD && (bt_xbox || precise > 0) {

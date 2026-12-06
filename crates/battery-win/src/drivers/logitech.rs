@@ -338,7 +338,28 @@ fn read_battery_20(
             continue;
         };
         match h.call(idx, f, func, &[]) {
-            Ok(p) => return Ok(parse_hidpp20_feature(feature_id, pid, &p)),
+            Ok(p) => {
+                let mut res = parse_hidpp20_feature(feature_id, pid, &p);
+                // Если заряд получен из 0x1004 / 0x1000, пробуем дополнительно прочитать мВ из 0x1001 (если поддерживается).
+                if let Some(ref mut bat) = res {
+                    if bat.millivolts.is_none()
+                        && matches!(feature_id, FEATURE_UNIFIED_BATTERY | FEATURE_BATTERY_STATUS)
+                    {
+                        if let Some(fv) =
+                            h.cached_feature_index(meta, idx, FEATURE_BATTERY_VOLTAGE)
+                        {
+                            if let Ok(vp) = h.call(idx, fv, 0, &[]) {
+                                if let Some(vbat) =
+                                    parse_hidpp20_feature(FEATURE_BATTERY_VOLTAGE, pid, &vp)
+                                {
+                                    bat.millivolts = vbat.millivolts;
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(res);
+            }
             Err(Some(e)) if is_sleep_error(e) => return Err(true),
             Err(_) => {}
         }

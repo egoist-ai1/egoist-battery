@@ -506,6 +506,11 @@ impl PollContext {
         set.into_iter().collect()
     }
 
+    /// Проверяет, есть ли среди HID-коллекций хотя бы одно устройство указанного `vid`.
+    pub fn has_vendor(&self, vid: u16) -> bool {
+        self.colls.iter().any(|c| c.vid == vid)
+    }
+
     /// Коллекции продукта `(vid, pid)`, удовлетворяющие фильтру.
     pub fn find<F>(&self, vid: u16, pid: u16, pred: F) -> Vec<&HidCollection>
     where

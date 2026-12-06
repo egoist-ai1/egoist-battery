@@ -150,20 +150,41 @@ fn calc_size(st: &TooltipState) -> (i32, i32) {
 
 fn format_tooltip_subtitle(d: &DeviceSnapshot) -> String {
     if let Some(ref ap) = d.airpods {
-        let fmt_p = |p: Option<u8>, ch: bool, age_s: u64, is_case: bool| -> String {
-            match p {
-                Some(v) if ch => format!("{v}% ⚡"),
-                Some(v) if is_case && age_s >= 60 => format!("{v}% ({}м)", age_s / 60),
-                Some(v) => format!("{v}%"),
-                None => "—".to_string(),
-            }
+        let fmt_bud = |label: &str, p: Option<u8>, ch: bool| -> Option<String> {
+            p.map(|v| {
+                if ch {
+                    format!("{label} {v}% (заряд)")
+                } else {
+                    format!("{label} {v}%")
+                }
+            })
         };
-        return format!(
-            "Л {} · П {} · Кейс {}",
-            fmt_p(ap.left.percent, ap.left.charging, ap.left.last_seen_secs, false),
-            fmt_p(ap.right.percent, ap.right.charging, ap.right.last_seen_secs, false),
-            fmt_p(ap.case.percent, ap.case.charging, ap.case.last_seen_secs, true),
-        );
+        let mut parts = Vec::new();
+        match (
+            fmt_bud("Левый", ap.left.percent, ap.left.charging),
+            fmt_bud("Правый", ap.right.percent, ap.right.charging),
+        ) {
+            (Some(l), Some(r)) => {
+                parts.push(l.replacen("Левый", "Л", 1));
+                parts.push(r.replacen("Правый", "П", 1));
+            }
+            (Some(l), None) => parts.push(l),
+            (None, Some(r)) => parts.push(r),
+            (None, None) => parts.push("В кейсе".to_string()),
+        }
+        if let Some(cp) = ap.case.percent {
+            let mut cs = if ap.case.charging {
+                format!("Кейс {cp}% (заряд)")
+            } else {
+                format!("Кейс {cp}%")
+            };
+            if ap.case.last_seen_secs >= 60 {
+                cs.push_str(&format!(" ({}м)", ap.case.last_seen_secs / 60));
+            }
+            parts.push(cs);
+        }
+        parts.push("шаг 10%".to_string());
+        return parts.join(" · ");
     }
 
     let mut parts = vec![d.connection.label_ru().to_string()];
@@ -188,7 +209,7 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
     let h = (cr.bottom - cr.top).max(1);
     let dpi = st.dpi;
 
-    if let Ok(surf) = Surface::new(&st.d2d, w, h) {
+    if let Ok(surf) = Surface::new_opaque(&st.d2d, w, h) {
         surf.begin(BG_SURFACE);
 
         let pad_x = px(12.0, dpi);
