@@ -294,14 +294,14 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
         return true;
     }
 
-    let pad_x = px(7.0, dpi);
-    let icon_sz = px(14.5, dpi);
-    let icon_gap = px(4.5, dpi);
+    let pad_x = px(8.0, dpi);
+    let icon_sz = px(15.0, dpi);
+    let icon_gap = px(5.0, dpi);
     let bolt_w = px(9.0, dpi);
-    let item_gap = px(10.5, dpi);
+    let item_gap = px(11.0, dpi);
 
     let ui_fam = st.d2d.ui_font_family();
-    let Ok(fmt_pct) = st.d2d.text_format(ui_fam, px(12.0, dpi), Weight::Medium, TextAlign::Left) else {
+    let Ok(fmt_pct) = st.d2d.text_format(ui_fam, px(12.5, dpi), Weight::Regular, TextAlign::Left) else {
         return false;
     };
 
@@ -343,11 +343,11 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
 
     // Мягкая подложка при наведении курсора (деликатная, без лишнего воздуха)
     if st.hover {
-        let inset_y = px(6.0, dpi);
+        let inset_y = px(4.5, dpi);
         let pill_bg = if st.light_theme {
-            rgba(0, 0, 0, 0.05)
+            rgba(0, 0, 0, 0.06)
         } else {
-            rgba(255, 255, 255, 0.06)
+            rgba(255, 255, 255, 0.08)
         };
         surf.fill_rounded_rect(
             D2D_RECT_F {
@@ -356,7 +356,7 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
                 right: w_px as f32 - 1.0,
                 bottom: bar_h as f32 - inset_y,
             },
-            px(5.0, dpi),
+            px(6.0, dpi),
             pill_bg,
         );
     }

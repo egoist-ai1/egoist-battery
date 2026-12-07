@@ -246,6 +246,12 @@ fn poll_single_slot(
             // чтобы poller сохранил последний известный заряд!
             asleep = true;
         }
+        Reply::Timeout
+            if meta.name.is_some() || !meta.features.is_empty() || meta.is_hidpp10.is_some() =>
+        {
+            // Кратковременный таймаут опроса уже известного устройства трактуем как сон без флаппинга.
+            asleep = true;
+        }
         Reply::Error(0x08 | 0x09) | Reply::Timeout if unknown && idx > 1 => {
             meta.absent_skips_left = 3;
             return None;

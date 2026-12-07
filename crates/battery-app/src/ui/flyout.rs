@@ -3,10 +3,10 @@
 use crate::ui::d2d::{D2DContext, Surface, TextAlign, Weight};
 use crate::ui::icons::{draw_bolt, draw_device_icon, draw_eye, draw_refresh};
 use crate::ui::theme::{
-    tone_color_dark, BG_CHIP, BG_HOVER, BG_SURFACE, DIVIDER, LIME, LIME_SOFT, RED, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, TRACK_BG,
+    tone_color_dark, BG_CHIP, BG_GLASS_TINT, BG_HOVER, BG_SURFACE, DIVIDER, LIME, LIME_SOFT, RED,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_BG,
 };
-use crate::ui::{apply_win11_card_chrome, monitor_work_area};
+use crate::ui::{apply_win11_card_chrome, monitor_work_area, trim_working_set};
 use battery_core::{
     clamp_popup_rect, format_age_ru, tone_for_device, AppConfig, DeviceSnapshot, DisplayMode,
     RectI, SizeI,
@@ -69,6 +69,7 @@ struct FlyoutState {
     config: AppConfig,
     autostart_on: bool,
     dpi: u32,
+    acrylic: bool,
     hover_idx: Option<usize>,
     scroll_y: f32,
     max_scroll_y: f32,
@@ -112,6 +113,7 @@ impl FlyoutWindow {
             config: AppConfig::default(),
             autostart_on: false,
             dpi: dpi.max(96),
+            acrylic: false,
             hover_idx: None,
             scroll_y: 0.0,
             max_scroll_y: 0.0,
@@ -137,7 +139,7 @@ impl FlyoutWindow {
             )
         }?;
 
-        apply_win11_card_chrome(hwnd);
+        state.borrow_mut().acrylic = apply_win11_card_chrome(hwnd);
         Ok(Self { hwnd, state })
     }
 
@@ -223,6 +225,7 @@ impl FlyoutWindow {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.state.borrow_mut().last_closed_at = Some(Instant::now());
+        trim_working_set();
     }
 
     pub fn take_actions(&self) -> Vec<FlyoutAction> {
@@ -267,10 +270,10 @@ fn calc_content_height(devices: &[DeviceSnapshot], dpi: u32) -> f32 {
 
 /// Возвращает `(ширина_px, высота_px, высота_контента, высота_видимого_списка)`.
 fn calc_flyout_layout(devices: &[DeviceSnapshot], dpi: u32) -> (i32, i32, f32, f32) {
-    let width = px(296.0, dpi);
-    let pad_y = px(12.0, dpi);
-    let header_h = px(26.0, dpi);
-    let footer_h = px(28.0, dpi);
+    let width = px(320.0, dpi);
+    let pad_y = px(14.0, dpi);
+    let header_h = px(28.0, dpi);
+    let footer_h = px(30.0, dpi);
 
     let content_h = calc_content_height(devices, dpi);
     let body_h = content_h.min(px(360.0, dpi));
@@ -317,25 +320,30 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
 
     st.zones.clear();
 
-    if let Ok(surf) = Surface::new_opaque(&st.d2d, w, h) {
-        surf.begin(BG_SURFACE);
+    let surf_res = if st.acrylic {
+        Surface::new_transparent(&st.d2d, w, h)
+    } else {
+        Surface::new_opaque(&st.d2d, w, h)
+    };
+    if let Ok(surf) = surf_res {
+        surf.begin(if st.acrylic { BG_GLASS_TINT } else { BG_SURFACE });
 
-        let pad_x = px(14.0, dpi);
-        let pad_y = px(12.0, dpi);
+        let pad_x = px(16.0, dpi);
+        let pad_y = px(14.0, dpi);
         let disp = st.d2d.display_font_family();
         let ui = st.d2d.ui_font_family();
 
-        let fmt_title = st.d2d.text_format(ui, px(12.0, dpi), Weight::SemiBold, TextAlign::Left).ok();
-        let fmt_count = st.d2d.text_format(ui, px(11.0, dpi), Weight::Regular, TextAlign::Right).ok();
-        let fmt_name = st.d2d.text_format(ui, px(12.5, dpi), Weight::SemiBold, TextAlign::Left).ok();
-        let fmt_meta = st.d2d.text_format(ui, px(10.5, dpi), Weight::Regular, TextAlign::Left).ok();
-        let fmt_pct = st.d2d.text_format(disp, px(14.5, dpi), Weight::SemiBold, TextAlign::Right).ok();
-        let fmt_chip_lbl = st.d2d.text_format(ui, px(10.0, dpi), Weight::Regular, TextAlign::Center).ok();
-        let fmt_chip_val = st.d2d.text_format(ui, px(11.5, dpi), Weight::SemiBold, TextAlign::Center).ok();
-        let fmt_btn = st.d2d.text_format(ui, px(11.0, dpi), Weight::Medium, TextAlign::Center).ok();
+        let fmt_title = st.d2d.text_format(disp, px(13.5, dpi), Weight::SemiBold, TextAlign::Left).ok();
+        let fmt_count = st.d2d.text_format(ui, px(11.5, dpi), Weight::Regular, TextAlign::Right).ok();
+        let fmt_name = st.d2d.text_format(ui, px(13.5, dpi), Weight::Medium, TextAlign::Left).ok();
+        let fmt_meta = st.d2d.text_format(ui, px(11.5, dpi), Weight::Regular, TextAlign::Left).ok();
+        let fmt_pct = st.d2d.text_format(disp, px(15.5, dpi), Weight::SemiBold, TextAlign::Right).ok();
+        let fmt_chip_lbl = st.d2d.text_format(ui, px(10.5, dpi), Weight::Regular, TextAlign::Center).ok();
+        let fmt_chip_val = st.d2d.text_format(ui, px(12.0, dpi), Weight::SemiBold, TextAlign::Center).ok();
+        let fmt_btn = st.d2d.text_format(ui, px(12.0, dpi), Weight::Medium, TextAlign::Center).ok();
 
         // Шапка
-        let header_h = px(26.0, dpi);
+        let header_h = px(28.0, dpi);
         let ref_btn = D2D_RECT_F {
             left: w as f32 - pad_x - px(24.0, dpi),
             top: pad_y,
@@ -408,7 +416,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
         // Список устройств без двойных карточек (с поддержкой прокрутки колесом мыши)
         let body_top = head_div_y + px(8.0, dpi);
         let gap = px(12.0, dpi);
-        let footer_btn_h = px(28.0, dpi);
+        let footer_btn_h = px(30.0, dpi);
         let footer_div_y = (h as f32 - pad_y - footer_btn_h - px(7.0, dpi)).round();
         let body_bottom = (footer_div_y - px(6.0, dpi)).max(body_top + 1.0);
         let body_h = body_bottom - body_top;
@@ -820,7 +828,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                 crate::ui::theme::rgba(0, 0, 0, 0.0)
             };
             if bg.a > 0.0 {
-                surf.fill_rounded_rect(rect, px(6.0, dpi), bg);
+                surf.fill_rounded_rect(rect, px(8.0, dpi), bg);
             }
 
             if active {
@@ -900,6 +908,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(cell) = ptr.as_ref() {
                     cell.borrow_mut().last_closed_at = Some(Instant::now());
                 }
+                trim_working_set();
             }
             LRESULT(0)
         }
@@ -909,6 +918,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(cell) = ptr.as_ref() {
                     cell.borrow_mut().last_closed_at = Some(Instant::now());
                 }
+                trim_working_set();
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
@@ -1025,7 +1035,7 @@ mod tests {
 
         let ten: Vec<DeviceSnapshot> = (0..10).map(dummy_mouse).collect();
         let (w, h, content_ten, body_ten) = calc_flyout_layout(&ten, 96);
-        assert_eq!(w, 296);
+        assert_eq!(w, 320);
         assert!(content_ten > body_ten);
         assert!(h < 500);
     }

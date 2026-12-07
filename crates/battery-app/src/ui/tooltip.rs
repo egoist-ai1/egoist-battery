@@ -3,7 +3,7 @@
 use crate::ui::d2d::{D2DContext, Surface, TextAlign, Weight};
 use crate::ui::icons::{draw_bolt, draw_device_icon};
 use crate::ui::theme::{
-    tone_color_dark, BG_SURFACE, DIVIDER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    tone_color_dark, BG_GLASS_TINT, BG_SURFACE, DIVIDER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::{apply_win11_card_chrome, monitor_work_area};
 use battery_core::{clamp_popup_rect, format_age_ru, tone_for_device, DeviceSnapshot, RectI, SizeI};
@@ -29,6 +29,7 @@ struct TooltipState {
     devices: Vec<DeviceSnapshot>,
     low_threshold: u8,
     dpi: u32,
+    acrylic: bool,
 }
 
 pub struct TooltipWindow {
@@ -58,6 +59,7 @@ impl TooltipWindow {
             devices: Vec::new(),
             low_threshold: 15,
             dpi: dpi.max(96),
+            acrylic: false,
         }));
 
         let hwnd = unsafe {
@@ -77,7 +79,7 @@ impl TooltipWindow {
             )
         }?;
 
-        apply_win11_card_chrome(hwnd);
+        state.borrow_mut().acrylic = apply_win11_card_chrome(hwnd);
         Ok(Self { hwnd, state })
     }
 
@@ -140,12 +142,12 @@ fn px(v: f32, dpi: u32) -> f32 {
 
 fn calc_size(st: &TooltipState) -> (i32, i32) {
     let dpi = st.dpi;
-    let w = px(252.0, dpi);
+    let w = px(276.0, dpi);
     if st.devices.is_empty() {
-        return (px(210.0, dpi).round() as i32, px(40.0, dpi).round() as i32);
+        return (px(226.0, dpi).round() as i32, px(44.0, dpi).round() as i32);
     }
-    let pad_y = px(9.0, dpi);
-    let row_h = px(34.0, dpi);
+    let pad_y = px(11.0, dpi);
+    let row_h = px(38.0, dpi);
     let gap = px(10.0, dpi);
     let h = pad_y * 2.0 + (st.devices.len() as f32) * row_h + ((st.devices.len() - 1) as f32) * gap;
     (w.round() as i32, h.round() as i32)
@@ -212,18 +214,23 @@ fn paint_tooltip(hwnd: HWND, st: &TooltipState) {
     let h = (cr.bottom - cr.top).max(1);
     let dpi = st.dpi;
 
-    if let Ok(surf) = Surface::new_opaque(&st.d2d, w, h) {
-        surf.begin(BG_SURFACE);
+    let surf_res = if st.acrylic {
+        Surface::new_transparent(&st.d2d, w, h)
+    } else {
+        Surface::new_opaque(&st.d2d, w, h)
+    };
+    if let Ok(surf) = surf_res {
+        surf.begin(if st.acrylic { BG_GLASS_TINT } else { BG_SURFACE });
 
-        let pad_x = px(12.0, dpi);
-        let pad_y = px(9.0, dpi);
-        let row_h = px(34.0, dpi);
+        let pad_x = px(14.0, dpi);
+        let pad_y = px(11.0, dpi);
+        let row_h = px(38.0, dpi);
         let gap = px(10.0, dpi);
         let ui_fam = st.d2d.ui_font_family();
 
-        let fmt_name = st.d2d.text_format(ui_fam, px(12.0, dpi), Weight::SemiBold, TextAlign::Left).ok();
-        let fmt_sub = st.d2d.text_format(ui_fam, px(10.5, dpi), Weight::Regular, TextAlign::Left).ok();
-        let fmt_pct = st.d2d.text_format(ui_fam, px(12.0, dpi), Weight::SemiBold, TextAlign::Right).ok();
+        let fmt_name = st.d2d.text_format(ui_fam, px(13.0, dpi), Weight::Medium, TextAlign::Left).ok();
+        let fmt_sub = st.d2d.text_format(ui_fam, px(11.5, dpi), Weight::Regular, TextAlign::Left).ok();
+        let fmt_pct = st.d2d.text_format(ui_fam, px(13.5, dpi), Weight::SemiBold, TextAlign::Right).ok();
 
         if st.devices.is_empty() {
             if let Some(ref fnm) = fmt_name {
