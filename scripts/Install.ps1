@@ -45,7 +45,9 @@ if (Test-Path -LiteralPath $uninstallSrc) {
 
 # Регистрируем автозапуск текущего пользователя и снимаем возможную блокировку StartupApproved.
 $runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-New-Item -Path $runPath -Force | Out-Null
+if (-not (Test-Path -LiteralPath $runPath)) {
+    New-Item -Path $runPath -Force | Out-Null
+}
 Set-ItemProperty -LiteralPath $runPath -Name 'EgoistBattery' -Value ('"' + $installedExe + '"')
 $approvedPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
 if (Test-Path -LiteralPath $approvedPath) {
@@ -54,9 +56,11 @@ if (Test-Path -LiteralPath $approvedPath) {
 
 # Регистрируем удаление в Параметрах Windows -> Приложения.
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\EgoistBattery'
-New-Item -Path $uninstallKey -Force | Out-Null
+if (-not (Test-Path -LiteralPath $uninstallKey)) {
+    New-Item -Path $uninstallKey -Force | Out-Null
+}
 Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayName' -Value 'Egoist Battery'
-Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayVersion' -Value '2.2.0'
+Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayVersion' -Value '2.2.1'
 Set-ItemProperty -LiteralPath $uninstallKey -Name 'Publisher' -Value 'Egoist AI'
 Set-ItemProperty -LiteralPath $uninstallKey -Name 'InstallLocation' -Value $installDir
 Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayIcon' -Value $installedExe
