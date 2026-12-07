@@ -124,6 +124,7 @@ pub struct TrayController {
     added: bool,
     current_icon: Option<HICON>,
     warned_low: BTreeSet<String>,
+    last_sig: Option<(Option<u8>, BatteryTone, String)>,
 }
 
 impl TrayController {
@@ -134,6 +135,7 @@ impl TrayController {
             added: false,
             current_icon: None,
             warned_low: BTreeSet::new(),
+            last_sig: None,
         }
     }
 
@@ -164,6 +166,11 @@ impl TrayController {
         } else {
             (None, BatteryTone::Muted, "Egoist Battery — нет устройств".to_string())
         };
+
+        let sig = (pct, tone, tip.clone());
+        if self.added && self.last_sig.as_ref() == Some(&sig) {
+            return;
+        }
 
         let new_icon = build_tray_icon(d2d, pct, tone);
         let mut nid = NOTIFYICONDATAW {
@@ -198,6 +205,7 @@ impl TrayController {
                 }
             }
             self.current_icon = new_icon;
+            self.last_sig = Some(sig);
         } else if let Some(ico) = new_icon {
             unsafe {
                 let _ = DestroyIcon(ico);
@@ -273,6 +281,7 @@ impl TrayController {
                 let _ = DestroyIcon(old);
             }
         }
+        self.last_sig = None;
     }
 }
 

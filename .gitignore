@@ -9,6 +9,7 @@ tools/
 *.user
 *.suo
 *.tmp
+*.pdb
 *.log
 .env*
 auth.json

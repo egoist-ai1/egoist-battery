@@ -1,5 +1,19 @@
 # История изменений
 
+## [2.3.1] - 2026-12-07
+
+Глубокая оптимизация стабильности, потребления ресурсов и подготовки релиза:
+- **Устранена утечка `AirPodsService`:** `fast_slot` переведён на `std::sync::Weak`, поэтому `BluetoothLEAdvertisementWatcher::Stop()` гарантированно вызывается при завершении работы.
+- **Автовосстановление BLE-сканера после сна:** добавлены `AirPodsService::restart_watcher` и `BatteryService::restart_ble`, вызываемые при `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`.
+- **Чистый UI-поток и 0 лишнего CPU:** убраны синхронный `SetupDiGetClassDevsW` (`airpods_snapshot()`) при наведении/клике и взаимное перетягивание Z-order с `Egoist Display`; переиспользуемая `ID2D1SolidColorBrush` в `Surface`, кэш иконки трея, переиспользование `SafeHandle` OVERLAPPED-события в `HidDevice`, отключение 1-секундного таймера в `TrayOnly` и фильтрация `WM_DEVICECHANGE` только по событиям подключения/удаления устройств.
+- **Автозапуск и CI:** `autostart::set_enabled(false)` трактует `ERROR_FILE_NOT_FOUND` как успех; GitHub Actions закреплены по точным SHA.
+
+## [2.3.0] - 2026-12-07
+
+- **Единый полупрозрачный стиль Win11 Acrylic:** `DWMSBT_TRANSIENTWINDOW` + `DwmExtendFrameIntoClientArea(-1)` + системная типографика `Segoe UI Variable Text/Display`.
+- **Стабильность Logitech G304:** `Reply::Timeout` при известном устройстве корректно переводит мышь в `asleep = true` без мигания списка `0 ↔ 1`.
+- **Оптимизация опроса и памяти:** интервал фонового опроса увеличен с `10` до `30 с`, добавлен `trim_working_set()` при закрытии меню и RAII `DcCleanup`.
+
 ## [2.2.1] - 2026-12-07
 
 Исправление установщика:

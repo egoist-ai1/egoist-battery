@@ -138,7 +138,7 @@ pub fn set_enabled(enable: bool) -> bool {
 
     if !enable {
         let del = unsafe { RegDeleteValueW(key, VALUE_NAME) };
-        return del.is_ok();
+        return del.is_ok() || del == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     }
 
     let Ok(exe) = std::env::current_exe() else {
@@ -179,8 +179,8 @@ mod tests {
     #[test]
     fn normalize_exe_path_strips_quotes_and_unc() {
         assert_eq!(
-            normalize_exe_path(r#""\\?\C:\Users\Egoist\AppData\Local\Programs\EgoistBattery\EgoistBattery.exe""#),
-            r"C:\Users\Egoist\AppData\Local\Programs\EgoistBattery\EgoistBattery.exe"
+            normalize_exe_path(r#""\\?\C:\Users\User\AppData\Local\Programs\EgoistBattery\EgoistBattery.exe""#),
+            r"C:\Users\User\AppData\Local\Programs\EgoistBattery\EgoistBattery.exe"
         );
         assert_eq!(
             normalize_exe_path(r#""C:\App\EgoistBattery.exe" --minimized"#),

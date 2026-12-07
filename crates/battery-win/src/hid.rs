@@ -22,7 +22,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 
 /// RAII-обёртка над Win32 HANDLE.
@@ -234,16 +234,19 @@ pub struct HidDevice {
     handle: SafeHandle,
     coll: HidCollection,
     overlapped: bool,
+    io_event: Option<SafeHandle>,
 }
 
 impl HidDevice {
     pub fn open_rw(coll: &HidCollection) -> Option<Self> {
         let access = FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0;
         let handle = open_hid_handle(&coll.path_wide, access, true).ok()?;
+        let evt = unsafe { CreateEventW(None, true, false, None) }.ok()?;
         Some(Self {
             handle,
             coll: coll.clone(),
             overlapped: true,
+            io_event: Some(SafeHandle(evt)),
         })
     }
 
@@ -253,6 +256,7 @@ impl HidDevice {
             handle,
             coll: coll.clone(),
             overlapped: false,
+            io_event: None,
         })
     }
 
@@ -275,10 +279,13 @@ impl HidDevice {
         let copy_len = buf.len().min(data.len());
         buf[..copy_len].copy_from_slice(&data[..copy_len]);
 
-        let Ok(evt) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        let Some(ref evt_guard) = self.io_event else {
             return false;
         };
-        let _evt_guard = SafeHandle(evt);
+        let evt = evt_guard.0;
+        unsafe {
+            let _ = ResetEvent(evt);
+        }
 
         let mut ov = OVERLAPPED {
             hEvent: evt,
@@ -310,10 +317,11 @@ impl HidDevice {
             return None;
         }
         let mut tmp = vec![0u8; in_len];
-        let Ok(evt) = (unsafe { CreateEventW(None, true, false, None) }) else {
-            return None;
-        };
-        let _evt_guard = SafeHandle(evt);
+        let evt_guard = self.io_event.as_ref()?;
+        let evt = evt_guard.0;
+        unsafe {
+            let _ = ResetEvent(evt);
+        }
 
         let mut ov = OVERLAPPED {
             hEvent: evt,

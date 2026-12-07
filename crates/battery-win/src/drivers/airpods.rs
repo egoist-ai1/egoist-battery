@@ -49,7 +49,8 @@ impl TrackerState {
 pub struct AirPodsService {
     state: Arc<Mutex<TrackerState>>,
     has_connected: Arc<AtomicBool>,
-    watcher: Option<BluetoothLEAdvertisementWatcher>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+    watcher: Mutex<Option<BluetoothLEAdvertisementWatcher>>,
 }
 
 impl AirPodsService {
@@ -62,11 +63,30 @@ impl AirPodsService {
         }));
         let has_connected = Arc::new(AtomicBool::new(false));
 
-        let watcher = Self::start_watcher(Arc::clone(&state), Arc::clone(&has_connected), on_change);
+        let watcher = Self::start_watcher(
+            Arc::clone(&state),
+            Arc::clone(&has_connected),
+            Arc::clone(&on_change),
+        );
         Self {
             state,
             has_connected,
-            watcher,
+            on_change,
+            watcher: Mutex::new(watcher),
+        }
+    }
+
+    /// Перезапускает BLE-сканер (например, после сна Windows или перезапуска Bluetooth-адаптера).
+    pub fn restart_watcher(&self) {
+        if let Ok(mut guard) = self.watcher.lock() {
+            if let Some(old) = guard.take() {
+                let _ = old.Stop();
+            }
+            *guard = Self::start_watcher(
+                Arc::clone(&self.state),
+                Arc::clone(&self.has_connected),
+                Arc::clone(&self.on_change),
+            );
         }
     }
 
@@ -191,8 +211,10 @@ impl AirPodsService {
 
 impl Drop for AirPodsService {
     fn drop(&mut self) {
-        if let Some(ref watcher) = self.watcher {
-            let _ = watcher.Stop();
+        if let Ok(mut guard) = self.watcher.lock() {
+            if let Some(watcher) = guard.take() {
+                let _ = watcher.Stop();
+            }
         }
     }
 }

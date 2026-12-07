@@ -207,20 +207,19 @@ impl BatteryService {
             cv: Condvar::new(),
         });
 
-        let fast_slot: Arc<Mutex<Option<Arc<AirPodsService>>>> = Arc::new(Mutex::new(None));
+        let fast_slot: Arc<Mutex<Option<std::sync::Weak<AirPodsService>>>> =
+            Arc::new(Mutex::new(None));
         let fast_slot_cb = Arc::clone(&fast_slot);
         let on_airpods_fast = Arc::clone(&on_airpods);
 
         let airpods = Arc::new(AirPodsService::start(Arc::new(move || {
             // Как только AirPods BLE изменился (смена Л/П, открытие кейса) — сразу шлём в UI!
-            if let Ok(guard) = fast_slot_cb.lock() {
-                if let Some(ref svc) = *guard {
-                    on_airpods_fast(svc.snapshot());
-                }
+            if let Some(svc) = fast_slot_cb.lock().ok().and_then(|g| g.as_ref()?.upgrade()) {
+                on_airpods_fast(svc.snapshot());
             }
         })));
         if let Ok(mut g) = fast_slot.lock() {
-            *g = Some(Arc::clone(&airpods));
+            *g = Some(Arc::downgrade(&airpods));
         }
 
         let sig_worker = Arc::clone(&signal);
@@ -278,6 +277,11 @@ impl BatteryService {
             g.force_rescan |= force_rescan;
             self.signal.cv.notify_one();
         }
+    }
+
+    /// Перезапускает BLE-сканер AirPods (после выхода Windows из сна).
+    pub fn restart_ble(&self) {
+        self.airpods.restart_watcher();
     }
 
     /// Быстрый срез AirPods без ожидания полного опроса HID.

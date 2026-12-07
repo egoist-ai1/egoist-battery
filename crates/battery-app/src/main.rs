@@ -59,7 +59,6 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 7;
 
 const TIMER_REPOSITION_ID: usize = 1;
 const TIMER_DEBOUNCE_REFRESH_ID: usize = 2;
-const TIMER_TRIM_RAM_ID: usize = 3;
 const TIMER_FOLLOWUP_1_ID: usize = 4;
 const TIMER_FOLLOWUP_2_ID: usize = 5;
 
@@ -249,9 +248,25 @@ struct AppState {
     light_theme: bool,
     last_log_sig: String,
     last_tray_toggle: Option<Instant>,
+    reposition_timer_on: bool,
 }
 
 impl AppState {
+    fn update_reposition_timer(&mut self) {
+        let want = self.config.display_mode == DisplayMode::TaskbarWidget;
+        if want == self.reposition_timer_on {
+            return;
+        }
+        self.reposition_timer_on = want;
+        unsafe {
+            if want {
+                SetTimer(Some(self.hwnd), TIMER_REPOSITION_ID, 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_REPOSITION_ID);
+            }
+        }
+    }
+
     fn rebuild_merged_devices(&mut self) {
         let mut merged = Vec::with_capacity(self.airpods_devices.len() + self.other_devices.len());
         merged.extend(self.airpods_devices.iter().cloned());
@@ -316,9 +331,12 @@ impl AppState {
         );
         self.tray
             .check_low_battery_alerts(&self.devices, self.config.low_battery_threshold);
+        self.update_reposition_timer();
 
         if let Some(ref flyout) = self.flyout {
-            flyout.update_data(&self.devices, &self.config, autostart::is_enabled());
+            if flyout.is_visible() {
+                flyout.update_data(&self.devices, &self.config, autostart::is_enabled());
+            }
         }
     }
 
@@ -369,13 +387,6 @@ impl AppState {
             return;
         }
 
-        if let Some(fresh_ap) = self.service.as_ref().map(BatteryService::airpods_snapshot) {
-            if !fresh_ap.is_empty() || !self.airpods_devices.is_empty() {
-                self.airpods_devices = fresh_ap;
-                self.rebuild_merged_devices();
-                self.sync_ui();
-            }
-        }
         if let Some(ref svc) = self.service {
             svc.request_refresh(true);
         }
@@ -390,13 +401,6 @@ impl AppState {
     fn show_tooltip_at(&mut self, anchor: RectI, dpi: u32) {
         if self.flyout.as_ref().is_some_and(FlyoutWindow::is_visible) {
             return;
-        }
-        if let Some(fresh_ap) = self.service.as_ref().map(BatteryService::airpods_snapshot) {
-            if fresh_ap != self.airpods_devices {
-                self.airpods_devices = fresh_ap;
-                self.rebuild_merged_devices();
-                self.sync_ui();
-            }
         }
         if let Some(ref tip) = self.tooltip {
             tip.show(anchor, &self.devices, self.config.low_battery_threshold, dpi);
@@ -578,6 +582,7 @@ fn main() {
         light_theme,
         last_log_sig: String::new(),
         last_tray_toggle: None,
+        reposition_timer_on: false,
     }));
 
     let state_ptr = Box::into_raw(state);
@@ -660,10 +665,6 @@ fn main() {
         ));
     }
 
-    unsafe {
-        SetTimer(Some(hwnd), TIMER_REPOSITION_ID, 1000, None);
-        SetTimer(Some(hwnd), TIMER_TRIM_RAM_ID, 60_000, None);
-    }
     trim_working_set();
 
     log_line(&format!(
@@ -682,7 +683,6 @@ fn main() {
         let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID);
         let _ = KillTimer(Some(hwnd), TIMER_FOLLOWUP_1_ID);
         let _ = KillTimer(Some(hwnd), TIMER_FOLLOWUP_2_ID);
-        let _ = KillTimer(Some(hwnd), TIMER_TRIM_RAM_ID);
         drop(Box::from_raw(state_ptr));
         CoUninitialize();
     }
@@ -781,10 +781,6 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wp.0 == TIMER_TRIM_RAM_ID {
-                trim_working_set();
-                return LRESULT(0);
-            }
             let mut st = cell.borrow_mut();
             if wp.0 == TIMER_REPOSITION_ID {
                 let want_widget = st.config.display_mode == DisplayMode::TaskbarWidget;
@@ -808,14 +804,17 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_DEVICECHANGE => {
-            // Многоступенчатый добор (350мс / 1.8с / 4.2с): мгновенно ловит USB/HID и дожидается инициализации Bluetooth/HFP.
-            schedule_hotplug_wave(hwnd);
+            // Реагируем только на реальное подключение/удаление/пересборку узлов устройств (DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE / DBT_DEVNODES_CHANGED).
+            if matches!(wp.0, 0x8000 | 0x8004 | 0x0007) {
+                schedule_hotplug_wave(hwnd);
+            }
             LRESULT(1)
         }
         WM_POWERBROADCAST => {
             let ev = wp.0 as u32;
             if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
                 if let Some(ref svc) = cell.borrow().service {
+                    svc.restart_ble();
                     svc.request_refresh(true);
                 }
                 schedule_hotplug_wave(hwnd);
