@@ -10,5 +10,8 @@ pub mod playstation;
 pub mod vendors;
 
 pub use config::{AppConfig, DisplayMode};
-pub use layout::{clamp_popup_rect, format_age_ru, tone_for_device, BatteryTone, RectI, SizeI};
+pub use layout::{
+    calc_taskbar_left, clamp_popup_rect, fit_visible_device_count, format_age_ru, tone_for_device,
+    BatteryTone, RectI, SizeI,
+};
 pub use model::{BatteryAccuracy, ConnectionKind, DeviceKind, DeviceSnapshot};

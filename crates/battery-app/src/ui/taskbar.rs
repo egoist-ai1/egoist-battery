@@ -6,13 +6,18 @@
 
 use crate::ui::d2d::{D2DContext, Surface, TextAlign, Weight};
 use crate::ui::icons::{draw_bolt, draw_device_icon};
-use crate::ui::theme::{rgba, taskbar_fg, taskbar_tone_color};
-use battery_core::{tone_for_device, DeviceKind, DeviceSnapshot, RectI};
+use crate::ui::theme::{
+    rgba, taskbar_fg, taskbar_hover_bg, taskbar_muted, taskbar_tone_color,
+};
+use battery_core::{
+    calc_taskbar_left, fit_visible_device_count, tone_for_device, DeviceKind, DeviceSnapshot, RectI,
+};
 use battery_win::logging::log_line;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -23,15 +28,104 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClassNameW,
-    GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadCursorW,
-    MoveWindow, PostMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, GW_HWNDPREV, HWND_TOP, IDC_ARROW,
-    MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_RBUTTONUP, WM_SIZE, WNDCLASSEXW, WS_CHILD,
+    GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
+    LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA,
+    GW_HWNDPREV, HWND_TOP, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CONTEXTMENU, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WNDCLASSEXW, WS_CHILD,
     WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
 };
 
-const MAX_VISIBLE_ITEMS: usize = 4;
+const MAX_VISIBLE_ITEMS: usize = 6;
+
+fn dock_sync_msg() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("EgoistTrayDock_LayoutSync")) })
+}
+
+struct DockAnchorInfo {
+    hwnd: HWND,
+    rect: RECT,
+    max_widgets_px: i32,
+}
+
+fn find_dock_anchor_info(taskbar: HWND) -> Option<DockAnchorInfo> {
+    let anchor = unsafe { FindWindowExW(Some(taskbar), None, w!("EgoistTrayDock_Anchor"), None) }.ok()?;
+    if anchor.0.is_null() || !unsafe { IsWindowVisible(anchor) }.as_bool() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(anchor, &mut rect) }.ok()?;
+    let max_raw = unsafe { GetWindowLongPtrW(anchor, GWLP_USERDATA) };
+    let max_widgets_px = if max_raw > 0 && max_raw < 16_384 {
+        max_raw as i32
+    } else {
+        0
+    };
+    Some(DockAnchorInfo {
+        hwnd: anchor,
+        rect,
+        max_widgets_px,
+    })
+}
+
+fn find_display_widget_width(taskbar: HWND) -> i32 {
+    let Ok(disp) = (unsafe { FindWindowExW(Some(taskbar), None, w!("EgoistDisplay_TaskbarWidget"), None) }) else {
+        return 0;
+    };
+    if disp.0.is_null() || !unsafe { IsWindowVisible(disp) }.as_bool() {
+        return 0;
+    }
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(disp, &mut r) }.is_err() {
+        return 0;
+    }
+    (r.right - r.left).max(0)
+}
+
+fn compute_battery_budget_px(taskbar: HWND, dpi: u32, anchor_max_widgets_px: i32) -> i32 {
+    let disp_w = find_display_widget_width(taskbar);
+    let gap = if disp_w > 0 {
+        px(4.0, dpi).round() as i32
+    } else {
+        0
+    };
+    let min_budget = px(96.0, dpi).round() as i32;
+    if anchor_max_widgets_px > 0 {
+        return (anchor_max_widgets_px - disp_w - gap).max(min_budget);
+    }
+    let mut bar = RECT::default();
+    let bar_w = if unsafe { GetClientRect(taskbar, &mut bar) }.is_ok() {
+        (bar.right - bar.left).max(0)
+    } else {
+        0
+    };
+    if bar_w > 0 {
+        let fallback_total = ((bar_w as f32) * 0.42).round() as i32;
+        (fallback_total - disp_w - gap).max(min_budget)
+    } else {
+        0
+    }
+}
+
+fn notify_dock_peers(taskbar: HWND) {
+    if !unsafe { IsWindow(Some(taskbar)) }.as_bool() {
+        return;
+    }
+    let msg = dock_sync_msg();
+    if msg == 0 {
+        return;
+    }
+    // Уведомляем и EgoistDisplay (чтобы мгновенно сдвинулся при росте ширины), и якорь Windhawk-капсулы (даже если он временно скрыт).
+    for cls in [w!("EgoistDisplay_TaskbarWidget"), w!("EgoistTrayDock_Anchor")] {
+        if let Ok(target) = unsafe { FindWindowExW(Some(taskbar), None, cls, None) } {
+            if !target.0.is_null() {
+                let _ = unsafe { PostMessageW(Some(target), msg, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    }
+}
 
 struct TaskbarState {
     d2d: Rc<D2DContext>,
@@ -49,8 +143,14 @@ struct TaskbarState {
     height_px: i32,
     last_dpi: u32,
     last_tray_rect: RECT,
+    last_anchor_rect: RECT,
+    last_anchor_hwnd: HWND,
     last_bar_rect: RECT,
     last_pos_width: i32,
+    last_budget_px: i32,
+    last_notified_left: i32,
+    last_notified_width: i32,
+    docked: bool,
     last_render_key: String,
 }
 
@@ -145,8 +245,14 @@ impl TaskbarWidget {
             height_px: (tb_rect.bottom - tb_rect.top).max(32),
             last_dpi: dpi,
             last_tray_rect: RECT::default(),
+            last_anchor_rect: RECT::default(),
+            last_anchor_hwnd: HWND::default(),
             last_bar_rect: RECT::default(),
             last_pos_width: -1,
+            last_budget_px: -1,
+            last_notified_left: i32::MIN,
+            last_notified_width: -1,
+            docked: find_dock_anchor_info(taskbar).is_some(),
             last_render_key: String::new(),
         }));
 
@@ -186,13 +292,21 @@ impl TaskbarWidget {
         unsafe {
             let _ = ShowWindow(widget.hwnd, SW_SHOWNOACTIVATE);
         }
+        notify_dock_peers(taskbar);
         log_line(&format!("Виджет прикреплён к Shell_TrayWnd (DPI={dpi})"));
         Some(widget)
     }
 
     pub fn alive(&self) -> bool {
         let taskbar = self.state.borrow().taskbar;
-        unsafe { IsWindow(Some(self.hwnd)).as_bool() && IsWindow(Some(taskbar)).as_bool() }
+        if !unsafe { IsWindow(Some(self.hwnd)).as_bool() && IsWindow(Some(taskbar)).as_bool() } {
+            return false;
+        }
+        let mut bar = RECT::default();
+        if unsafe { GetWindowRect(taskbar, &mut bar) }.is_err() {
+            return false;
+        }
+        (bar.bottom - bar.top) <= (bar.right - bar.left)
     }
 
     pub fn dpi(&self) -> u32 {
@@ -215,12 +329,7 @@ impl TaskbarWidget {
     pub fn set_items(&self, devices: &[DeviceSnapshot], low_threshold: u8) {
         {
             let mut st = self.state.borrow_mut();
-            st.items = devices
-                .iter()
-                .filter(|d| !d.hidden)
-                .take(MAX_VISIBLE_ITEMS)
-                .cloned()
-                .collect();
+            st.items = devices.iter().filter(|d| !d.hidden).cloned().collect();
             st.low_threshold = low_threshold;
         }
         self.paint();
@@ -264,6 +373,7 @@ impl Drop for TaskbarWidget {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+        notify_dock_peers(taskbar);
     }
 }
 
@@ -283,11 +393,20 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
     };
     st.last_dpi = dpi;
 
-    let mut render_key = format!("dpi={dpi};h={bar_h};hov={};lt={};low={};", st.hover, st.light_theme, st.low_threshold);
+    let anchor_max = find_dock_anchor_info(st.taskbar)
+        .map(|a| a.max_widgets_px)
+        .unwrap_or(0);
+    let budget_px = compute_battery_budget_px(st.taskbar, dpi, anchor_max);
+    st.last_budget_px = budget_px;
+
+    let mut render_key = format!(
+        "dpi={dpi};h={bar_h};hov={};lt={};low={};dk={};bdg={budget_px};",
+        st.hover, st.light_theme, st.low_threshold, st.docked
+    );
     for d in &st.items {
         render_key.push_str(&format!(
-            "{}={:?}:{}:{}:{};",
-            d.key, d.percent, d.charging, d.asleep, d.updated_age_secs > 180
+            "{}={:?}:{:?}:{}:{}:{};",
+            d.key, d.kind, d.percent, d.charging, d.asleep, d.updated_age_secs > 180
         ));
     }
     if render_key == st.last_render_key {
@@ -305,32 +424,62 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
         return false;
     };
 
-    // Считаем требуемую ширину виджета.
+    // Считаем требуемую ширину каждого устройства и подбираем сколько поместится в бюджет капсулы.
     struct ItemLayout {
         w_text: f32,
+        w_total: f32,
         text: String,
     }
 
-    let mut layouts = Vec::new();
-    let mut total_w = pad_x * 2.0;
+    let mut all_layouts = Vec::with_capacity(st.items.len());
+    let mut item_widths_px = Vec::with_capacity(st.items.len());
+    for d in &st.items {
+        let text = d.short_percent_text();
+        let (tw, _) = st.d2d.measure_text_tabular(&text, &fmt_pct);
+        let w_text = tw.ceil();
+        let mut w_total = icon_sz + icon_gap + w_text;
+        if d.charging {
+            w_total += px(2.0, dpi) + bolt_w;
+        }
+        item_widths_px.push(w_total.ceil() as i32);
+        all_layouts.push(ItemLayout {
+            w_text,
+            w_total,
+            text,
+        });
+    }
 
-    if st.items.is_empty() {
-        total_w += icon_sz + px(14.0, dpi);
+    let sample_overflow_text = format!("+{}", st.items.len().saturating_sub(1).max(1));
+    let (ov_w_sample, _) = st.d2d.measure_text_tabular(&sample_overflow_text, &fmt_pct);
+    let (shown_count, overflow_count) = fit_visible_device_count(
+        &item_widths_px,
+        item_gap.ceil() as i32,
+        (pad_x * 2.0).ceil() as i32,
+        ov_w_sample.ceil() as i32,
+        MAX_VISIBLE_ITEMS,
+        budget_px,
+    );
+
+    let overflow_label = if overflow_count > 0 {
+        let lbl = format!("+{overflow_count}");
+        let (w, _) = st.d2d.measure_text_tabular(&lbl, &fmt_pct);
+        Some((lbl, w.ceil()))
     } else {
-        for (i, d) in st.items.iter().enumerate() {
-            let text = d.short_percent_text();
-            let (tw, _) = st.d2d.measure_text_tabular(&text, &fmt_pct);
-            total_w += icon_sz + icon_gap + tw.ceil();
-            if d.charging {
-                total_w += px(2.0, dpi) + bolt_w;
-            }
-            if i + 1 < st.items.len() {
+        None
+    };
+
+    let mut total_w = pad_x * 2.0;
+    if shown_count == 0 {
+        total_w += icon_sz;
+    } else {
+        for (i, lay) in all_layouts.iter().take(shown_count).enumerate() {
+            total_w += lay.w_total;
+            if i + 1 < shown_count {
                 total_w += item_gap;
             }
-            layouts.push(ItemLayout {
-                w_text: tw.ceil(),
-                text,
-            });
+        }
+        if let Some((_, ov_w)) = overflow_label {
+            total_w += item_gap + ov_w;
         }
     }
 
@@ -341,14 +490,14 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
 
     surf.begin(rgba(0, 0, 0, 0.0));
 
-    // Мягкая подложка при наведении курсора (деликатная, без лишнего воздуха)
+    // Мягкая подложка при наведении курсора (внутри капсулы DockLike — чуть компактнее по вертикали)
     if st.hover {
-        let inset_y = px(4.5, dpi);
-        let pill_bg = if st.light_theme {
-            rgba(0, 0, 0, 0.06)
+        let inset_y = if st.docked {
+            px(6.0, dpi)
         } else {
-            rgba(255, 255, 255, 0.08)
+            px(4.5, dpi)
         };
+        let pill_bg = taskbar_hover_bg(st.light_theme);
         surf.fill_rounded_rect(
             D2D_RECT_F {
                 left: 1.0,
@@ -362,9 +511,8 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
     }
 
     let mid_y = bar_h as f32 * 0.5;
-    if st.items.is_empty() {
-        let mut fg = taskbar_fg(st.light_theme);
-        fg.a = 0.5;
+    if shown_count == 0 {
+        let fg = taskbar_muted(st.light_theme);
         let ir = D2D_RECT_F {
             left: pad_x,
             top: mid_y - icon_sz * 0.5,
@@ -374,7 +522,7 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
         draw_device_icon(&st.d2d, &surf, DeviceKind::Other, ir, fg);
     } else {
         let mut x = pad_x;
-        for (i, d) in st.items.iter().enumerate() {
+        for (i, d) in st.items.iter().take(shown_count).enumerate() {
             let tone = tone_for_device(d, st.low_threshold);
             let mut txt_col = taskbar_tone_color(tone, st.light_theme);
             let mut ico_col = taskbar_fg(st.light_theme);
@@ -392,7 +540,7 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
             draw_device_icon(&st.d2d, &surf, d.kind, ir, ico_col);
             x += icon_sz + icon_gap;
 
-            let lay = &layouts[i];
+            let lay = &all_layouts[i];
             surf.draw_text_tabular(
                 &st.d2d,
                 &lay.text,
@@ -424,6 +572,21 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
                 x += bolt_w;
             }
             x += item_gap;
+        }
+        if let Some((ref lbl, ov_w)) = overflow_label {
+            let ov_col = taskbar_muted(st.light_theme);
+            surf.draw_text_tabular(
+                &st.d2d,
+                lbl,
+                &fmt_pct,
+                D2D_RECT_F {
+                    left: x,
+                    top: 0.0,
+                    right: x + ov_w + 4.0,
+                    bottom: bar_h as f32,
+                },
+                ov_col,
+            );
         }
     }
 
@@ -472,10 +635,22 @@ fn reposition_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
         let d = unsafe { GetDpiForWindow(st.taskbar) };
         if d == 0 { st.last_dpi } else { d }
     };
-    if dpi != st.last_dpi {
-        st.last_dpi = dpi;
-        paint_widget(hwnd, st);
+
+    let mut bar = RECT::default();
+    if unsafe { GetWindowRect(st.taskbar, &mut bar) }.is_err() {
+        return false;
     }
+    // Если панель задач стала вертикальной — открепляемся и уходим в трей.
+    if (bar.bottom - bar.top) > (bar.right - bar.left) {
+        return false;
+    }
+
+    let mut bar_client = RECT::default();
+    let bar_client_h = if unsafe { GetClientRect(st.taskbar, &mut bar_client) }.is_ok() {
+        (bar_client.bottom - bar_client.top).max(1)
+    } else {
+        st.height_px
+    };
 
     let Ok(tray) = (unsafe { FindWindowExW(Some(st.taskbar), None, w!("TrayNotifyWnd"), None) }) else {
         return true;
@@ -485,28 +660,61 @@ fn reposition_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
     }
 
     let mut tr = RECT::default();
-    let mut bar = RECT::default();
     let _ = unsafe { GetWindowRect(tray, &mut tr) };
-    let _ = unsafe { GetWindowRect(st.taskbar, &mut bar) };
 
-    let mut pt = POINT {
+    let anchor_info = find_dock_anchor_info(st.taskbar);
+    let docked = anchor_info.is_some();
+    let anchor_hwnd = anchor_info.as_ref().map(|a| a.hwnd).unwrap_or_default();
+    let anchor_rect = anchor_info.as_ref().map(|a| a.rect);
+    let anchor_max = anchor_info.as_ref().map(|a| a.max_widgets_px).unwrap_or(0);
+    let ar_cmp = anchor_rect.unwrap_or_default();
+    let budget_px = compute_battery_budget_px(st.taskbar, dpi, anchor_max);
+
+    if dpi != st.last_dpi
+        || bar_client_h != st.height_px
+        || st.docked != docked
+        || budget_px != st.last_budget_px
+    {
+        st.last_dpi = dpi;
+        st.docked = docked;
+        paint_widget(hwnd, st);
+    }
+
+    let mut pt_tray = POINT {
         x: tr.left,
         y: bar.top,
     };
-    let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(st.taskbar, &mut pt) };
-    let left = pt.x - st.width_px - px(1.0, dpi).round() as i32;
+    let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(st.taskbar, &mut pt_tray) };
 
-    if let Some(rb) = st.rebar {
-        if unsafe { IsWindow(Some(rb)).as_bool() } {
-            let mut rr = RECT::default();
-            let _ = unsafe { GetWindowRect(rb, &mut rr) };
-            let mut tl = POINT {
-                x: rr.left,
-                y: rr.top,
-            };
-            let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(st.taskbar, &mut tl) };
-            if tl.x + (rr.right - rr.left) > left && left > tl.x {
-                let _ = unsafe { MoveWindow(rb, tl.x, tl.y, left - tl.x, rr.bottom - rr.top, true) };
+    let anchor_left_client = anchor_rect.map(|ar| {
+        let mut pt = POINT {
+            x: ar.left,
+            y: bar.top,
+        };
+        let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(st.taskbar, &mut pt) };
+        pt.x
+    });
+
+    let left = calc_taskbar_left(
+        pt_tray.x,
+        anchor_left_client,
+        st.width_px,
+        px(1.0, dpi).round() as i32,
+    );
+
+    if !docked {
+        if let Some(rb) = st.rebar {
+            if unsafe { IsWindow(Some(rb)).as_bool() } {
+                let mut rr = RECT::default();
+                let _ = unsafe { GetWindowRect(rb, &mut rr) };
+                let mut tl = POINT {
+                    x: rr.left,
+                    y: rr.top,
+                };
+                let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(st.taskbar, &mut tl) };
+                if tl.x + (rr.right - rr.left) > left && left > tl.x {
+                    let _ = unsafe { MoveWindow(rb, tl.x, tl.y, left - tl.x, rr.bottom - rr.top, true) };
+                }
             }
         }
     }
@@ -520,7 +728,10 @@ fn reposition_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
         let mut cls = [0u16; 64];
         let len = unsafe { GetClassNameW(prev, &mut cls) } as usize;
         let name = String::from_utf16_lossy(&cls[..len]);
-        if name == "EgoistBattery_TaskbarWidget" || name == "EgoistDisplay_TaskbarWidget" {
+        if name == "EgoistBattery_TaskbarWidget"
+            || name == "EgoistDisplay_TaskbarWidget"
+            || name == "EgoistTrayDock_Anchor"
+        {
             cur = prev;
             continue;
         }
@@ -528,8 +739,11 @@ fn reposition_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
         break;
     }
 
+    let anchor_changed = anchor_hwnd != st.last_anchor_hwnd;
     if !covered
+        && !anchor_changed
         && tr == st.last_tray_rect
+        && ar_cmp == st.last_anchor_rect
         && bar == st.last_bar_rect
         && st.last_pos_width == st.width_px
     {
@@ -537,6 +751,8 @@ fn reposition_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
     }
 
     st.last_tray_rect = tr;
+    st.last_anchor_rect = ar_cmp;
+    st.last_anchor_hwnd = anchor_hwnd;
     st.last_bar_rect = bar;
     st.last_pos_width = st.width_px;
 
@@ -551,6 +767,11 @@ fn reposition_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
     };
+    if anchor_changed || left != st.last_notified_left || st.width_px != st.last_notified_width {
+        st.last_notified_left = left;
+        st.last_notified_width = st.width_px;
+        notify_dock_peers(st.taskbar);
+    }
     true
 }
 
@@ -606,6 +827,7 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_CONTEXTMENU => LRESULT(0),
         WM_LBUTTONUP | WM_RBUTTONUP => {
             if let Some(cell) = ptr.as_ref() {
                 let st = cell.borrow();
@@ -614,6 +836,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        other if other != 0 && other == dock_sync_msg() => {
+            if let Some(cell) = ptr.as_ref() {
+                let mut st = cell.borrow_mut();
+                reposition_widget(hwnd, &mut st);
+            }
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }

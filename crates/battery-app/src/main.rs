@@ -784,12 +784,15 @@ unsafe extern "system" fn host_wnd_proc(
             let mut st = cell.borrow_mut();
             if wp.0 == TIMER_REPOSITION_ID {
                 let want_widget = st.config.display_mode == DisplayMode::TaskbarWidget;
-                let need_reattach = if let Some(ref w) = st.widget {
+                let detached = if let Some(ref w) = st.widget {
                     !w.reposition()
                 } else {
-                    want_widget
+                    false
                 };
-                if need_reattach && want_widget {
+                if detached {
+                    st.widget = None;
+                }
+                if (detached || st.widget.is_none()) && want_widget {
                     st.sync_ui();
                 }
             } else if matches!(

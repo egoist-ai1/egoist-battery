@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use windows::core::{w, HSTRING};
+use windows::core::{w, BOOL, HSTRING};
 use windows::Win32::Foundation::{POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
@@ -22,8 +22,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
-    IDWriteTypography, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    IDWriteTextLayout, IDWriteTypography, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE,
     DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_GDI_NATURAL,
@@ -75,13 +75,35 @@ struct FormatKey {
     align: TextAlign,
 }
 
-/// Фабрики Direct2D и DirectWrite с кэшем `IDWriteTextFormat` и табличных цифр (`tnum`).
+/// Фабрики Direct2D и DirectWrite с кэшем `IDWriteTextFormat`, выбором шрифта Egoist DS и табличными цифрами (`tnum`).
 pub struct D2DContext {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
+    display_family: &'static str,
+    ui_family: &'static str,
     round_stroke: Option<ID2D1StrokeStyle>,
     tabular_typo: Option<IDWriteTypography>,
     format_cache: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
+}
+
+/// Выбирает первое доступное в системе семейство шрифтов DirectWrite (включая пользовательские).
+fn resolve_font_family(dwrite: &IDWriteFactory, candidates: &[&'static str]) -> &'static str {
+    let mut collection: Option<IDWriteFontCollection> = None;
+    if unsafe { dwrite.GetSystemFontCollection(&mut collection, false) }.is_ok() {
+        if let Some(col) = collection {
+            for &name in candidates {
+                let wide = HSTRING::from(name);
+                let mut index = 0u32;
+                let mut exists = BOOL(0);
+                if unsafe { col.FindFamilyName(&wide, &mut index, &mut exists) }.is_ok()
+                    && exists.as_bool()
+                {
+                    return name;
+                }
+            }
+        }
+    }
+    candidates.last().copied().unwrap_or("Segoe UI")
 }
 
 impl D2DContext {
@@ -89,6 +111,10 @@ impl D2DContext {
         let factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
+        let display_family =
+            resolve_font_family(&dwrite, &["Onest", "Segoe UI Variable Display", "Segoe UI"]);
+        let ui_family =
+            resolve_font_family(&dwrite, &["Onest", "Segoe UI Variable Text", "Segoe UI"]);
 
         let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
             startCap: D2D1_CAP_STYLE_ROUND,
@@ -109,6 +135,8 @@ impl D2DContext {
         Ok(Self {
             factory,
             dwrite,
+            display_family,
+            ui_family,
             round_stroke,
             tabular_typo,
             format_cache: RefCell::new(HashMap::new()),
@@ -116,11 +144,11 @@ impl D2DContext {
     }
 
     pub fn display_font_family(&self) -> &'static str {
-        "Segoe UI Variable Display"
+        self.display_family
     }
 
     pub fn ui_font_family(&self) -> &'static str {
-        "Segoe UI Variable Text"
+        self.ui_family
     }
 
     /// Возвращает (из кэша или создаёт один раз) `IDWriteTextFormat` с обрезанием по символам (`…`).
@@ -576,5 +604,31 @@ impl Drop for Surface {
             let _ = DeleteObject(self.bitmap.into());
             let _ = DeleteDC(self.hdc);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{D2DContext, TextAlign, Weight};
+
+    #[test]
+    fn resolves_installed_font_and_measures_tabular_digits() {
+        let ctx = D2DContext::new().expect("D2DContext::new");
+        let ui = ctx.ui_font_family();
+        let disp = ctx.display_font_family();
+        assert!(matches!(ui, "Onest" | "Segoe UI Variable Text" | "Segoe UI"));
+        assert!(matches!(
+            disp,
+            "Onest" | "Segoe UI Variable Display" | "Segoe UI"
+        ));
+
+        let fmt = ctx
+            .text_format(ui, 13.0, Weight::Medium, TextAlign::Left)
+            .expect("text_format");
+        let (w1, h1) = ctx.measure_text_tabular("11%", &fmt);
+        let (w8, h8) = ctx.measure_text_tabular("88%", &fmt);
+        assert!(w1 > 0.0 && h1 > 0.0 && h8 > 0.0);
+        // Табличные цифры (tnum) должны давать одинаковую ширину для 11% и 88%.
+        assert!((w1 - w8).abs() < 0.75, "tnum width mismatch: {w1} vs {w8}");
     }
 }

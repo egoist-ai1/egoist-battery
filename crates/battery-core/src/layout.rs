@@ -66,6 +66,69 @@ pub fn tone_for_device(dev: &DeviceSnapshot, low_threshold: u8) -> BatteryTone {
     }
 }
 
+/// Вычисляет левую координату виджета в клиентских координатах `Shell_TrayWnd`:
+/// при активном якоре капсулы (`EgoistTrayDock_Anchor`) прижимает правый край к нему,
+/// иначе встаёт слева от `TrayNotifyWnd` с зазором `fallback_gap_px`.
+pub fn calc_taskbar_left(
+    tray_left_client: i32,
+    dock_anchor_left_client: Option<i32>,
+    widget_w: i32,
+    fallback_gap_px: i32,
+) -> i32 {
+    match dock_anchor_left_client {
+        Some(anchor_left) => (anchor_left - widget_w).max(0),
+        None => (tray_left_client - widget_w - fallback_gap_px.max(0)).max(0),
+    }
+}
+
+/// Подбирает сколько устройств показать на панели задач в рамках доступного бюджета ширины `budget_px`
+/// (но не больше `max_items`). Если часть устройств не помещается, резервирует место под индикатор `+N`.
+/// Возвращает `(shown_count, overflow_count)`.
+pub fn fit_visible_device_count(
+    item_widths: &[i32],
+    item_gap: i32,
+    pad_x_total: i32,
+    overflow_badge_w: i32,
+    max_items: usize,
+    budget_px: i32,
+) -> (usize, usize) {
+    let total = item_widths.len();
+    if total == 0 {
+        return (0, 0);
+    }
+    let gap = item_gap.max(0);
+    let cap = max_items.max(1).min(total);
+
+    let width_for = |shown: usize, has_overflow: bool| -> i32 {
+        let mut w = pad_x_total.max(0);
+        for (idx, &iw) in item_widths.iter().take(shown).enumerate() {
+            if idx > 0 {
+                w += gap;
+            }
+            w += iw.max(0);
+        }
+        if has_overflow {
+            w += gap + overflow_badge_w.max(0);
+        }
+        w
+    };
+
+    if budget_px <= 0 {
+        return (cap, total - cap);
+    }
+
+    // Сначала пробуем уместить все до cap; если не лезет — уменьшаем с учётом бейджа `+N`.
+    for shown in (1..=cap).rev() {
+        let overflow = total - shown;
+        if width_for(shown, overflow > 0) <= budget_px {
+            return (shown, overflow);
+        }
+    }
+
+    // Минимум одно устройство показываем всегда, даже на очень узкой панели.
+    (1, total - 1)
+}
+
 /// Позиционирует всплывающее окно (`tooltip` или `flyout`) над или под якорем (виджетом/точкой трея),
 /// жёстко зажимая его внутри `work_area` с отступом `margin` от краёв, чтобы ничего не обрезалось.
 pub fn clamp_popup_rect(anchor: RectI, popup: SizeI, work_area: RectI, margin: i32) -> PopupRect {
@@ -170,5 +233,36 @@ mod tests {
             12,
         );
         assert_eq!(r.x, -1440 + 12);
+    }
+
+    #[test]
+    fn taskbar_left_supports_dock_anchor_and_multi_device_growth() {
+        // Без якоря — штатно слева от TrayNotifyWnd с зазором 1 px
+        assert_eq!(calc_taskbar_left(2200, None, 58, 1), 2141);
+        // С якорем капсулы — правый край прижат к anchor_left при 1, 2 и 3 устройствах
+        assert_eq!(calc_taskbar_left(2000, Some(2290), 58, 1), 2232);
+        assert_eq!(calc_taskbar_left(1940, Some(2290), 116, 1), 2174);
+        assert_eq!(calc_taskbar_left(1880, Some(2290), 174, 1), 2116);
+        // Узкий экран не уходит в отрицательные координаты
+        assert_eq!(calc_taskbar_left(100, Some(40), 120, 1), 0);
+    }
+
+    #[test]
+    fn fits_multiple_devices_and_emits_overflow_when_tight() {
+        // 0 устройств
+        assert_eq!(fit_visible_device_count(&[], 11, 16, 22, 6, 400), (0, 0));
+        // 4 устройства свободно помещаются в 400 px
+        let four = [52, 52, 52, 52];
+        assert_eq!(fit_visible_device_count(&four, 11, 16, 22, 6, 400), (4, 0));
+        // 6 устройств помещаются в 600 px
+        let six = [52; 6];
+        assert_eq!(fit_visible_device_count(&six, 11, 16, 22, 6, 600), (6, 0));
+        // 8 устройств при лимите 6 показывают 6 и +2
+        let eight = [52; 8];
+        assert_eq!(fit_visible_device_count(&eight, 11, 16, 22, 6, 800), (6, 2));
+        // Жёсткий бюджет 220 px: 3*52 + 2*11 + 16 = 194 (без бейджа), но с +3 нужно 194+11+22=227 > 220 -> 2 устройства +4 (16+52+11+52+11+22=164 <= 220)
+        assert_eq!(fit_visible_device_count(&six, 11, 16, 22, 6, 220), (2, 4));
+        // Сверхтесный бюджет всё равно показывает хотя бы 1 устройство
+        assert_eq!(fit_visible_device_count(&six, 11, 16, 22, 6, 40), (1, 5));
     }
 }
