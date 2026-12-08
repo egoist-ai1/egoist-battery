@@ -142,6 +142,10 @@ impl TrayController {
         }
     }
 
+    pub fn is_added(&self) -> bool {
+        self.added
+    }
+
     pub fn set_visible(&mut self, visible: bool, d2d: &D2DContext, devices: &[DeviceSnapshot], low_threshold: u8) {
         if !visible {
             self.remove();

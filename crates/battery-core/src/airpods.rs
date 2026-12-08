@@ -13,8 +13,8 @@ pub const APPLE_COMPANY_ID: u16 = 0x004C;
 /// Сроки жизни и фильтрации BLE-пакетов AirPods (в миллисекундах).
 const PACKET_TYPE_PROXIMITY_PAIRING: u8 = 0x07;
 const PACKET_LEN_PROXIMITY: u8 = 0x19;
-const MIN_PACKET_LEN: usize = 27;
-const MIN_RSSI_DBM: i16 = -85;
+pub const MIN_PACKET_LEN: usize = 27;
+pub const MIN_RSSI_DBM: i16 = -85;
 const BUD_FRESH_MS: u64 = 90_000;
 const BUD_ABSENT_CLEAR_MS: u64 = 4_000;
 const BUD_EXPIRE_MS: u64 = 600_000;
@@ -69,6 +69,11 @@ fn model_name_from_id(model_id: u16) -> Option<&'static str> {
         _ => return None,
     };
     Some(name)
+}
+
+/// Проверяет, является ли Apple Manufacturer Data (`0x004C`) валидным пакетом Proximity Pairing от AirPods/Beats.
+pub fn is_proximity_pairing_packet(data: &[u8]) -> bool {
+    decode_proximity_packet(data).is_some()
 }
 
 /// Декодирует сырой Manufacturer Data буфер Apple (`0x004C`, 27-байтный Proximity-пакет).
@@ -669,5 +674,18 @@ mod tests {
         tracker.ingest_advertisement(0x9999, -50, &pkt, 1_100);
         assert!(tracker.has_fresh_ble_for_all(&connected, 2_000, 5_000));
         assert!(!tracker.has_fresh_ble_for_all(&connected, 10_000, 5_000));
+    }
+
+    #[test]
+    fn filters_non_airpods_apple_packets() {
+        // Пакеты iPhone Nearby Info (0x10) и Find My (0x12) не должны запускать Bluetooth-пробы AirPods.
+        let iphone_nearby = [0x10u8; 27];
+        let find_my = [0x12u8; 27];
+        assert!(!is_proximity_pairing_packet(&iphone_nearby));
+        assert!(!is_proximity_pairing_packet(&find_my));
+        assert!(!is_proximity_pairing_packet(&[0x07u8; 16]));
+
+        let airpods_pkt = sample_packet(0x2027, true, 8, 7, 9, 0);
+        assert!(is_proximity_pairing_packet(&airpods_pkt));
     }
 }

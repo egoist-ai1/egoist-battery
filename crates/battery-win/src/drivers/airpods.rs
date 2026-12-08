@@ -3,7 +3,10 @@
 use crate::drivers::bluetooth::query_bt_battery_by_name;
 use crate::hid::DevInfoSet;
 use crate::logging::log_line;
-use battery_core::airpods::{AirPodsTracker, PairedAirPods, APPLE_COMPANY_ID};
+use battery_core::airpods::{
+    is_proximity_pairing_packet, AirPodsTracker, PairedAirPods, APPLE_COMPANY_ID, MIN_PACKET_LEN,
+    MIN_RSSI_DBM,
+};
 use battery_core::DeviceSnapshot;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,6 +113,9 @@ impl AirPodsService {
                 return Ok(());
             };
             let rssi = args.RawSignalStrengthInDBm().unwrap_or(-127);
+            if rssi < MIN_RSSI_DBM {
+                return Ok(());
+            }
             let Ok(adv) = args.Advertisement() else {
                 return Ok(());
             };
@@ -122,13 +128,12 @@ impl AirPodsService {
             }
 
             let mut changed = false;
-            let mut valid_apple = false;
             let mut probe_due = false;
             for i in 0..count {
                 let Ok(section) = mfg_list.GetAt(i) else { continue };
                 let Ok(buf) = section.Data() else { continue };
                 let Ok(len) = buf.Length() else { continue };
-                if len < 16 {
+                if (len as usize) < MIN_PACKET_LEN {
                     continue;
                 }
                 let Ok(reader) = DataReader::FromBuffer(&buf) else {
@@ -138,25 +143,25 @@ impl AirPodsService {
                 if reader.ReadBytes(&mut bytes).is_err() {
                     continue;
                 }
-                if rssi >= -85 {
-                    valid_apple = true;
+                // Отбрасываем чужие Apple BLE пакеты (iPhone/MacBook/AirTag/FindMy) до захвата мьютекса и PnP-проб.
+                if !is_proximity_pairing_packet(&bytes) {
+                    continue;
                 }
                 if let Ok(mut st) = state_cb.lock() {
                     let now_ms = st.now_ms();
                     if st.tracker.ingest_advertisement(ble_addr, rssi, &bytes, now_ms) {
                         changed = true;
                     }
-                    if valid_apple
-                        && !changed
+                    if !changed
                         && !has_connected.load(Ordering::Relaxed)
-                        && now_ms.saturating_sub(st.last_conn_probe_ms) >= 900
+                        && now_ms.saturating_sub(st.last_conn_probe_ms) >= 2500
                     {
                         st.last_conn_probe_ms = now_ms;
                         probe_due = true;
                     }
                 }
             }
-            if !changed && probe_due && enumerate_paired_airpods().iter().any(|d| d.connected) {
+            if !changed && probe_due && has_connected_paired_airpods() {
                 changed = true;
             }
             if changed {
@@ -184,7 +189,7 @@ impl AirPodsService {
 
     /// Проверяет, есть ли свежие BLE-данные (<= 5 с) для всех подключённых AirPods (или нет подключённых).
     pub fn has_fresh_for_connected(&self) -> bool {
-        let paired = enumerate_paired_airpods();
+        let paired = enumerate_paired_airpods_inner(false);
         let Ok(mut st) = self.state.lock() else {
             return true;
         };
@@ -229,8 +234,19 @@ impl Drop for BtFindGuard {
     }
 }
 
+/// Быстрая проверка, подключены ли спаренные AirPods (без тяжёлого опроса HFP-батареи).
+fn has_connected_paired_airpods() -> bool {
+    enumerate_paired_airpods_inner(false)
+        .iter()
+        .any(|d| d.connected)
+}
+
 /// Собирает список спаренных в Windows устройств Apple AirPods (по AAP GUID) и проверяет подключение.
 fn enumerate_paired_airpods() -> Vec<PairedAirPods> {
+    enumerate_paired_airpods_inner(true)
+}
+
+fn enumerate_paired_airpods_inner(include_hfp: bool) -> Vec<PairedAirPods> {
     let mut aap_addrs = BTreeSet::new();
     let mut conn_addrs = BTreeSet::new();
 
@@ -280,7 +296,6 @@ fn enumerate_paired_airpods() -> Vec<PairedAirPods> {
         }
     }
 
-    let hfp_map = query_bt_battery_by_name();
     let mut result = Vec::new();
 
     let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
@@ -321,7 +336,6 @@ fn enumerate_paired_airpods() -> Vec<PairedAirPods> {
 
         if is_airpods {
             let connected = info.fConnected.as_bool() || conn_addrs.contains(&addr);
-            let hfp_percent = hfp_map.get(&name).copied();
             result.push(PairedAirPods {
                 key_id: format!("{addr:012X}"),
                 display_name: if name.is_empty() {
@@ -331,12 +345,22 @@ fn enumerate_paired_airpods() -> Vec<PairedAirPods> {
                 },
                 address: addr,
                 connected,
-                hfp_percent,
+                hfp_percent: None,
             });
         }
 
         if unsafe { BluetoothFindNextDevice(find_handle, &mut info) }.is_err() {
             break;
+        }
+    }
+
+    // HFP-резерв опрашиваем только когда есть хотя бы одни реально подключённые AirPods.
+    if include_hfp && result.iter().any(|d| d.connected) {
+        let hfp_map = query_bt_battery_by_name();
+        for item in &mut result {
+            if item.connected {
+                item.hfp_percent = hfp_map.get(&item.display_name).copied();
+            }
         }
     }
 

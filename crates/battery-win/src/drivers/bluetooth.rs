@@ -4,7 +4,7 @@ use crate::hid::{DevInfoSet, PollContext};
 use battery_core::model::{guess_kind_from_name, BatteryAccuracy, ConnectionKind, DeviceKind, DeviceSnapshot};
 use battery_core::vendors::strip_bt_service_suffix;
 use std::collections::BTreeMap;
-use windows::core::GUID;
+use windows::core::{w, GUID};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_Status, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
     SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, CM_DEVNODE_STATUS_FLAGS, CM_PROB,
@@ -92,178 +92,184 @@ fn slice_as_mut_bytes<T>(s: &mut [T]) -> &mut [u8] {
 /// Читает карту `{имя_устройства -> процент}` для подключённых Bluetooth-устройств Windows (HFP/GATT).
 /// Также добавляет в `PollContext` все Bluetooth-устройства, не покрытые специализированными драйверами.
 pub fn poll_bluetooth(ctx: &mut PollContext, exclude_names: &[String]) {
-    let Ok(di) = (unsafe { SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES | DIGCF_PRESENT) })
-    else {
-        return;
-    };
-    let _guard = DevInfoSet(di);
-
     let mut container_name: BTreeMap<String, String> = BTreeMap::new();
     let mut container_cod: BTreeMap<String, u32> = BTreeMap::new();
     let mut container_conn: BTreeMap<String, bool> = BTreeMap::new();
     let mut battery: BTreeMap<String, FoundBattery> = BTreeMap::new();
 
-    let mut idx = 0u32;
-    loop {
-        let mut dd = SP_DEVINFO_DATA {
-            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
-            ..Default::default()
-        };
-        if unsafe { SetupDiEnumDeviceInfo(di, idx, &mut dd) }.is_err() {
-            break;
-        }
-        idx += 1;
-
-        let mut inst_buf = [0u16; 512];
-        if unsafe { SetupDiGetDeviceInstanceIdW(di, &dd, Some(&mut inst_buf), None) }.is_err() {
+    // Фильтруем на уровне PnP-энумератора ядра вместо перебора всех ~600 устройств системы.
+    for enumerator in [w!("BTHENUM"), w!("BTHLE"), w!("BTHLEDEVICE")] {
+        let Ok(di) = (unsafe {
+            SetupDiGetClassDevsW(None, enumerator, None, DIGCF_ALLCLASSES | DIGCF_PRESENT)
+        }) else {
             continue;
-        }
-        let inst_len = inst_buf.iter().position(|&c| c == 0).unwrap_or(inst_buf.len());
-        let inst = String::from_utf16_lossy(&inst_buf[..inst_len]);
-        if !(inst.starts_with("BTHENUM\\")
-            || inst.starts_with("BTHLE\\")
-            || inst.starts_with("BTHLEDEVICE\\"))
-        {
-            continue;
-        }
-
-        let mut container_guid = GUID::zeroed();
-        let mut t = DEVPROPTYPE(0);
-        let mut cid = inst.clone();
-        let guid_bytes = unsafe {
-            std::slice::from_raw_parts_mut(
-                (&mut container_guid as *mut GUID).cast::<u8>(),
-                std::mem::size_of::<GUID>(),
-            )
         };
-        if unsafe {
-            SetupDiGetDevicePropertyW(
-                di,
-                &dd,
-                &DEVPKEY_Device_ContainerId,
-                &mut t,
-                Some(guid_bytes),
-                None,
-                0,
-            )
-        }
-        .is_ok()
-        {
-            let mut gbuf = [0u16; 64];
-            let n = unsafe { StringFromGUID2(&container_guid, &mut gbuf) };
-            if n > 1 {
-                cid = String::from_utf16_lossy(&gbuf[..(n as usize - 1)]);
-            }
-        }
+        let _guard = DevInfoSet(di);
 
-        let mut name = str_prop(di, &dd, &DEVPKEY_Device_FriendlyName);
-        if name.is_empty() {
-            name = str_prop(di, &dd, &DEVPKEY_Device_DeviceDesc);
-        }
-
-        if inst.starts_with("BTHENUM\\DEV_") || inst.starts_with("BTHLE\\DEV_") {
-            if !name.is_empty() {
-                container_name.insert(cid.clone(), name.clone());
+        let mut idx = 0u32;
+        loop {
+            let mut dd = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if unsafe { SetupDiEnumDeviceInfo(di, idx, &mut dd) }.is_err() {
+                break;
             }
-            let mut cod = 0u32;
-            let cod_bytes = unsafe {
-                std::slice::from_raw_parts_mut((&mut cod as *mut u32).cast::<u8>(), 4)
+            idx += 1;
+
+            let mut inst_buf = [0u16; 512];
+            if unsafe { SetupDiGetDeviceInstanceIdW(di, &dd, Some(&mut inst_buf), None) }.is_err() {
+                continue;
+            }
+            let inst_len = inst_buf.iter().position(|&c| c == 0).unwrap_or(inst_buf.len());
+            let inst = String::from_utf16_lossy(&inst_buf[..inst_len]);
+            if !(inst.starts_with("BTHENUM\\")
+                || inst.starts_with("BTHLE\\")
+                || inst.starts_with("BTHLEDEVICE\\"))
+            {
+                continue;
+            }
+
+            let mut container_guid = GUID::zeroed();
+            let mut t = DEVPROPTYPE(0);
+            let mut cid = inst.clone();
+            let guid_bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (&mut container_guid as *mut GUID).cast::<u8>(),
+                    std::mem::size_of::<GUID>(),
+                )
             };
             if unsafe {
                 SetupDiGetDevicePropertyW(
                     di,
                     &dd,
-                    &K_CLASS_OF_DEVICE,
+                    &DEVPKEY_Device_ContainerId,
                     &mut t,
-                    Some(cod_bytes),
+                    Some(guid_bytes),
                     None,
                     0,
                 )
             }
             .is_ok()
-                && t == DEVPROP_TYPE_UINT32
             {
-                container_cod.insert(cid.clone(), cod);
+                let mut gbuf = [0u16; 64];
+                let n = unsafe { StringFromGUID2(&container_guid, &mut gbuf) };
+                if n > 1 {
+                    cid = String::from_utf16_lossy(&gbuf[..(n as usize - 1)]);
+                }
             }
 
-            let mut conn_val = 0u8;
+            let mut name = str_prop(di, &dd, &DEVPKEY_Device_FriendlyName);
+            if name.is_empty() {
+                name = str_prop(di, &dd, &DEVPKEY_Device_DeviceDesc);
+            }
+
+            if inst.starts_with("BTHENUM\\DEV_") || inst.starts_with("BTHLE\\DEV_") {
+                if !name.is_empty() {
+                    // BTHENUM идёт первым — не даём последующему BTHLE\DEV_ перезаписать Classic-имя у dual-mode устройств.
+                    container_name.entry(cid.clone()).or_insert_with(|| name.clone());
+                }
+                let mut cod = 0u32;
+                let cod_bytes = unsafe {
+                    std::slice::from_raw_parts_mut((&mut cod as *mut u32).cast::<u8>(), 4)
+                };
+                if unsafe {
+                    SetupDiGetDevicePropertyW(
+                        di,
+                        &dd,
+                        &K_CLASS_OF_DEVICE,
+                        &mut t,
+                        Some(cod_bytes),
+                        None,
+                        0,
+                    )
+                }
+                .is_ok()
+                    && t == DEVPROP_TYPE_UINT32
+                {
+                    container_cod.entry(cid.clone()).or_insert(cod);
+                }
+
+                let mut conn_val = 0u8;
+                if unsafe {
+                    SetupDiGetDevicePropertyW(
+                        di,
+                        &dd,
+                        &K_IS_CONNECTED,
+                        &mut t,
+                        Some(std::slice::from_mut(&mut conn_val)),
+                        None,
+                        0,
+                    )
+                }
+                .is_ok()
+                    && t == DEVPROP_TYPE_BOOLEAN
+                {
+                    // У dual-mode (Classic + BLE) устройств один ContainerId: не затираем true значением false.
+                    *container_conn.entry(cid.clone()).or_insert(false) |= conn_val != 0;
+                }
+            }
+
+            let mut pct = 0u8;
+            if unsafe {
+                SetupDiGetDevicePropertyW(
+                    di,
+                    &dd,
+                    &K_BT_BATTERY,
+                    &mut t,
+                    Some(std::slice::from_mut(&mut pct)),
+                    None,
+                    0,
+                )
+            }
+            .is_err()
+                || t != DEVPROP_TYPE_BYTE
+                || pct > 100
+            {
+                continue;
+            }
+
+            let mut svc_conn = 1u8;
             if unsafe {
                 SetupDiGetDevicePropertyW(
                     di,
                     &dd,
                     &K_IS_CONNECTED,
                     &mut t,
-                    Some(std::slice::from_mut(&mut conn_val)),
+                    Some(std::slice::from_mut(&mut svc_conn)),
                     None,
                     0,
                 )
             }
-            .is_ok()
-                && t == DEVPROP_TYPE_BOOLEAN
+            .is_err()
+                || t != DEVPROP_TYPE_BOOLEAN
             {
-                container_conn.insert(cid.clone(), conn_val != 0);
+                svc_conn = 1;
             }
-        }
 
-        let mut pct = 0u8;
-        if unsafe {
-            SetupDiGetDevicePropertyW(
-                di,
-                &dd,
-                &K_BT_BATTERY,
-                &mut t,
-                Some(std::slice::from_mut(&mut pct)),
-                None,
-                0,
-            )
-        }
-        .is_err()
-            || t != DEVPROP_TYPE_BYTE
-            || pct > 100
-        {
-            continue;
-        }
-
-        let mut svc_conn = 1u8;
-        if unsafe {
-            SetupDiGetDevicePropertyW(
-                di,
-                &dd,
-                &K_IS_CONNECTED,
-                &mut t,
-                Some(std::slice::from_mut(&mut svc_conn)),
-                None,
-                0,
-            )
-        }
-        .is_err()
-            || t != DEVPROP_TYPE_BOOLEAN
-        {
-            svc_conn = 1;
-        }
-
-        let mut st = CM_DEVNODE_STATUS_FLAGS(0);
-        let mut prob = CM_PROB(0);
-        if unsafe { CM_Get_DevNode_Status(&mut st, &mut prob, dd.DevInst, 0) } == CR_SUCCESS
-            && (st.0 & DN_HAS_PROBLEM.0) != 0
-        {
-            continue;
-        }
-
-        let connected = svc_conn != 0;
-        if let Some(prev) = battery.get(&cid) {
-            if prev.connected && !connected {
+            let mut st = CM_DEVNODE_STATUS_FLAGS(0);
+            let mut prob = CM_PROB(0);
+            if unsafe { CM_Get_DevNode_Status(&mut st, &mut prob, dd.DevInst, 0) } == CR_SUCCESS
+                && (st.0 & DN_HAS_PROBLEM.0) != 0
+            {
                 continue;
             }
+
+            let connected = svc_conn != 0;
+            if let Some(prev) = battery.get(&cid) {
+                if prev.connected && !connected {
+                    continue;
+                }
+            }
+            battery.insert(
+                cid,
+                FoundBattery {
+                    pct,
+                    name: strip_bt_service_suffix(&name),
+                    connected,
+                },
+            );
         }
-        battery.insert(
-            cid,
-            FoundBattery {
-                pct,
-                name: strip_bt_service_suffix(&name),
-                connected,
-            },
-        );
     }
 
     for (cid, found) in battery {

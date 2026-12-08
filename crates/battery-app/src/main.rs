@@ -252,6 +252,11 @@ struct AppState {
 }
 
 impl AppState {
+    fn tray_needs_add(&self) -> bool {
+        (self.widget.is_none() || self.config.display_mode == DisplayMode::TrayOnly)
+            && !self.tray.is_added()
+    }
+
     fn update_reposition_timer(&mut self) {
         let want = self.config.display_mode == DisplayMode::TaskbarWidget;
         if want == self.reposition_timer_on {
@@ -721,9 +726,14 @@ unsafe extern "system" fn host_wnd_proc(
             let mut st = cell.borrow_mut();
             let next = st.airpods_inbox.lock().ok().and_then(|mut g| g.take());
             if let Some(ap) = next {
-                st.airpods_devices = ap;
-                st.rebuild_merged_devices();
-                st.sync_ui();
+                let changed = st.airpods_devices != ap;
+                if changed {
+                    st.airpods_devices = ap;
+                    st.rebuild_merged_devices();
+                }
+                if changed || st.tray_needs_add() {
+                    st.sync_ui();
+                }
             }
             LRESULT(0)
         }
@@ -731,9 +741,14 @@ unsafe extern "system" fn host_wnd_proc(
             let mut st = cell.borrow_mut();
             let next = st.others_inbox.lock().ok().and_then(|mut g| g.take());
             if let Some(others) = next {
-                st.other_devices = others;
-                st.rebuild_merged_devices();
-                st.sync_ui();
+                let changed = st.other_devices != others;
+                if changed {
+                    st.other_devices = others;
+                    st.rebuild_merged_devices();
+                }
+                if changed || st.tray_needs_add() {
+                    st.sync_ui();
+                }
             }
             LRESULT(0)
         }
