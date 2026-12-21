@@ -3,12 +3,12 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_BYTES: u64 = 256 * 1024;
 
-static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+pub(crate) static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// Возвращает каталог данных приложения `%LOCALAPPDATA%\EgoistBattery`.
 pub fn app_data_dir() -> PathBuf {
@@ -30,8 +30,7 @@ pub fn log_path() -> PathBuf {
 
 /// Пишет строку с отметкой времени в `%LOCALAPPDATA%\EgoistBattery\app.log`.
 pub fn log_line(msg: &str) {
-    let lock = LOG_LOCK.get_or_init(|| Mutex::new(()));
-    let Ok(_guard) = lock.lock() else {
+    let Ok(_guard) = LOG_LOCK.lock() else {
         return;
     };
 

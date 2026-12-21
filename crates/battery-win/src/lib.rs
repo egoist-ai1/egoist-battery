@@ -3,6 +3,7 @@
 pub mod autostart;
 pub mod drivers;
 pub mod hid;
+pub mod history;
 pub mod logging;
 pub mod poller;
 

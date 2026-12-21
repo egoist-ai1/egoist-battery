@@ -4,11 +4,13 @@ use battery_core::model::{guess_kind_from_name, DeviceKind};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::slice;
-use windows::core::PCWSTR;
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Devices::Properties::{DEVPROPTYPE, DEVPKEY_Device_ContainerId};
+use windows::Win32::System::Com::StringFromGUID2;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature,
@@ -64,6 +66,41 @@ impl Drop for PreparsedGuard {
     }
 }
 
+pub(crate) fn container_id(
+    di: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    dd: &SP_DEVINFO_DATA,
+) -> Option<String> {
+    let mut container_guid = GUID::zeroed();
+    let mut t = DEVPROPTYPE(0);
+
+    let guid_bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&mut container_guid as *mut GUID).cast::<u8>(),
+            std::mem::size_of::<GUID>(),
+        )
+    };
+    if unsafe {
+        SetupDiGetDevicePropertyW(
+            di,
+            dd,
+            &DEVPKEY_Device_ContainerId,
+            &mut t,
+            Some(guid_bytes),
+            None,
+            0,
+        )
+    }
+    .is_ok() && container_guid != GUID::zeroed()
+    {
+        let mut gbuf = [0u16; 64];
+        let n = unsafe { StringFromGUID2(&container_guid, &mut gbuf) };
+        if n > 1 {
+            return Some(String::from_utf16_lossy(&gbuf[..(n as usize - 1)]));
+        }
+    }
+
+    None
+}
 /// Описание одной верхней HID-коллекции.
 #[derive(Debug, Clone)]
 pub struct HidCollection {
@@ -73,6 +110,7 @@ pub struct HidCollection {
     pub pid: u16,
     pub caps: HIDP_CAPS,
     pub iface: Option<i32>,
+    pub container: Option<String>,
 }
 
 impl HidCollection {
@@ -139,8 +177,12 @@ pub fn enum_hid() -> Vec<HidCollection> {
         unsafe {
             (*det).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
         }
+        let mut dd = SP_DEVINFO_DATA {
+            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
         if unsafe {
-            SetupDiGetDeviceInterfaceDetailW(di, &ifd, Some(det), needed, None, None)
+            SetupDiGetDeviceInterfaceDetailW(di, &ifd, Some(det), needed, None, Some(&mut dd))
         }
         .is_err()
         {
@@ -187,6 +229,10 @@ pub fn enum_hid() -> Vec<HidCollection> {
             pid,
             caps,
             iface,
+            container: if caps.UsagePage == 1 && caps.Usage == 5
+                && (vid == 0x045E || (vid == 0x054C && caps.InputReportByteLength > 64)) {
+                container_id(di, &dd)
+            } else { None },
         });
     }
     out
@@ -485,10 +531,13 @@ impl PollContext {
         self.out.iter().any(|o| o.name == name)
     }
 
-    pub fn has_bluetooth_device_named(&self, substr: &str) -> bool {
-        self.out
-            .iter()
-            .any(|s| s.connection.is_bluetooth() && s.name.contains(substr))
+    /// Идентификация по HID допустима только при однозначном соответствии.
+    pub fn gamepad_container(&self, vid: u16, pid: Option<u16>) -> Option<&str> {
+        let mut matches = self.colls.iter().filter(|c| {
+            c.vid == vid && pid.is_none_or(|p| c.pid == p) && c.page() == 1 && c.usage() == 5
+        });
+        let first = matches.next()?.container.as_deref()?;
+        matches.all(|c| c.container.as_deref() == Some(first)).then_some(first)
     }
 
     pub fn mark_charging_by_name(&mut self, name: &str) {

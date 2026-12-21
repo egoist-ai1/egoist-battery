@@ -56,7 +56,8 @@ pub fn poll_playstation(ctx: &mut PollContext) {
 
         ctx.add(
             DeviceSnapshot {
-                key: format!("ps:{:04X}:{}", c.pid, fnv1a_32(&c.path)),
+                key: c.container.as_ref().map(|id| format!("bt:{id}"))
+                    .unwrap_or_else(|| format!("ps:{:04X}:{}", c.pid, fnv1a_32(&c.path))),
                 name: bat.model_name.to_string(),
                 kind: DeviceKind::Gamepad,
                 connection,

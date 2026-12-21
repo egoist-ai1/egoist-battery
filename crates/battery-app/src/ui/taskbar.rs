@@ -406,7 +406,7 @@ fn paint_widget(hwnd: HWND, st: &mut TaskbarState) -> bool {
     for d in &st.items {
         render_key.push_str(&format!(
             "{}={:?}:{:?}:{}:{}:{};",
-            d.key, d.kind, d.percent, d.charging, d.asleep, d.updated_age_secs > 180
+            d.key, d.kind, d.percent, d.charging, d.asleep, d.battery_cached()
         ));
     }
     if render_key == st.last_render_key {

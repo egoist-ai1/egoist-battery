@@ -77,6 +77,22 @@ pub struct AirPodsPart {
     pub percent: Option<u8>,
     pub charging: bool,
     pub last_seen_secs: u64,
+    pub cached: bool,
+}
+
+impl AirPodsPart {
+    /// Сохранённое значение всегда сопровождается давностью.
+    pub fn display_ru(&self) -> String {
+        match self.percent {
+            None => "—".into(),
+            Some(p) if self.cached && self.last_seen_secs >= 60 => {
+                format!("{p}% · {}м", self.last_seen_secs / 60)
+            }
+            Some(p) if self.cached => format!("{p}% · {}с", self.last_seen_secs),
+            Some(p) if self.charging => format!("{p}%+"),
+            Some(p) => format!("{p}%"),
+        }
+    }
 }
 
 /// Детализация AirPods для карточки и подсказки.
@@ -117,13 +133,28 @@ impl DeviceSnapshot {
         } else if let Some(ref txt) = self.level_text {
             txt.clone()
         } else {
-            "?".to_string()
+            "—".to_string()
         }
     }
 
     /// Проверяет, ниже ли заряд заданного порога (исключая активно заряжающиеся и уснувшие без данных).
     pub fn is_low(&self, threshold: u8) -> bool {
-        !self.charging && self.percent.is_some_and(|p| p <= threshold)
+        !self.charging && !self.battery_cached() && self.percent.is_some_and(|p| p <= threshold)
+    }
+
+    pub fn battery_cached(&self) -> bool {
+        self.asleep
+            || self.updated_age_secs >= 20
+            || (self.connection == ConnectionKind::BluetoothLe
+                && self.airpods.is_none()
+                && self.updated_age_secs > 0)
+            || self.airpods.as_ref().is_some_and(|ap| {
+                !ap.hfp_fallback
+                    && self.percent.is_some()
+                    && [&ap.left, &ap.right]
+                        .iter()
+                        .all(|b| b.percent.is_none() || b.cached)
+            })
     }
 }
 

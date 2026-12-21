@@ -13,6 +13,7 @@ use battery_core::{
     clamp_popup_rect, format_age_ru, tone_for_device, AppConfig, DeviceSnapshot, DisplayMode,
     RectI, SizeI,
 };
+use battery_win::history::{recent_history, HistoryRow};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -42,6 +43,7 @@ use windows_numerics::Vector2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlyoutAction {
+    History,
     Refresh,
     ToggleHidden(String),
     ToggleDisplayMode,
@@ -51,6 +53,7 @@ pub enum FlyoutAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HitTarget {
+    History,
     Refresh,
     ToggleEye(String),
     DisplayMode,
@@ -69,6 +72,7 @@ struct FlyoutState {
     notify_hwnd: HWND,
     action_msg: u32,
     devices: Vec<DeviceSnapshot>,
+    history: Option<Vec<HistoryRow>>,
     config: AppConfig,
     autostart_on: bool,
     dpi: u32,
@@ -114,6 +118,7 @@ impl FlyoutWindow {
             notify_hwnd,
             action_msg,
             devices: Vec::new(),
+            history: None,
             config: AppConfig::default(),
             autostart_on: false,
             dpi: dpi.max(96),
@@ -176,6 +181,7 @@ impl FlyoutWindow {
             st.hover_idx = None;
             st.scroll_y = 0.0;
             st.last_anchor = Some(anchor);
+            st.history = None;
             let (w, h, content_h, body_h) = calc_flyout_layout(&st.devices, st.dpi);
             st.max_scroll_y = (content_h - body_h).max(0.0);
             (w, h)
@@ -208,6 +214,14 @@ impl FlyoutWindow {
         }
     }
 
+    pub fn toggle_history(&self) {
+        let mut st = self.state.borrow_mut();
+        st.history = st.history.is_none().then(Vec::new);
+        st.scroll_y = 0.0;
+        st.hover_idx = None;
+        st.zones.clear();
+    }
+
     pub fn update_data(
         &self,
         devices: &[DeviceSnapshot],
@@ -222,7 +236,8 @@ impl FlyoutWindow {
             st.devices = devices.to_vec();
             st.config = config.clone();
             st.autostart_on = autostart_on;
-            let (w_px, h_px, content_h, body_h) = calc_flyout_layout(&st.devices, st.dpi);
+            if st.history.is_some() { st.history = Some(recent_history()); }
+            let (w_px, h_px, content_h, body_h) = layout_for_height(content_height(&st), st.dpi);
             st.max_scroll_y = (content_h - body_h).max(0.0);
             st.scroll_y = st.scroll_y.clamp(0.0, st.max_scroll_y);
 
@@ -319,12 +334,23 @@ fn calc_content_height(devices: &[DeviceSnapshot], dpi: u32) -> f32 {
 
 /// Возвращает `(ширина_px, высота_px, высота_контента, высота_видимого_списка)`.
 fn calc_flyout_layout(devices: &[DeviceSnapshot], dpi: u32) -> (i32, i32, f32, f32) {
+    layout_for_height(calc_content_height(devices, dpi), dpi)
+}
+
+fn content_height(st: &FlyoutState) -> f32 {
+    if let Some(rows) = &st.history {
+        px(22.0 + 46.0 * rows.len().max(1) as f32, st.dpi)
+    } else {
+        calc_content_height(&st.devices, st.dpi)
+    }
+}
+
+fn layout_for_height(content_h: f32, dpi: u32) -> (i32, i32, f32, f32) {
     let width = px(FLYOUT_W_DP, dpi);
     let pad_y = px(PAD_Y_DP, dpi);
     let header_h = px(HEADER_H_DP, dpi);
     let footer_h = px(FOOTER_H_DP, dpi);
 
-    let content_h = calc_content_height(devices, dpi);
     let body_h = content_h.min(px(360.0, dpi));
 
     let total_h = pad_y
@@ -422,8 +448,14 @@ fn contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
 }
 
 fn format_device_meta(d: &DeviceSnapshot, is_hidden: bool) -> String {
-    let mut parts = vec![d.connection.label_ru().to_string()];
-    if let Some(badge) = d.accuracy.badge_ru() {
+    if d.percent.is_none() && d.level_text.is_none() {
+        return if d.airpods.is_some() {
+            "Подключено · ждём данные о заряде".into()
+        } else { "Подключено · заряд недоступен".into() };
+    }
+    let hfp = d.airpods.as_ref().is_some_and(|a| a.hfp_fallback);
+    let mut parts = vec![if hfp { "Общий заряд · HFP".into() } else { d.connection.label_ru().to_string() }];
+    if let Some(badge) = d.accuracy.badge_ru().filter(|_| !hfp) {
         parts.push(badge.to_string());
     }
     if let Some(mv) = d.millivolts {
@@ -431,6 +463,9 @@ fn format_device_meta(d: &DeviceSnapshot, is_hidden: bool) -> String {
     }
     if d.updated_age_secs >= 20 || d.asleep {
         parts.push(format_age_ru(d.updated_age_secs, d.asleep));
+    }
+    if d.battery_cached() && !d.asleep && d.updated_age_secs < 20 {
+        parts.push(format!("{} с назад", d.updated_age_secs));
     }
     if is_hidden {
         parts.push("скрыто".to_string());
@@ -483,7 +518,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
         };
         if let Some(ref ft) = fmt_title {
             surf.draw_text(
-                "Egoist Battery",
+                if st.history.is_some() { "История" } else { "Egoist Battery" },
                 ft,
                 D2D_RECT_F {
                     left: pad_x,
@@ -494,20 +529,28 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                 TEXT_PRIMARY,
             );
         }
-        let count_text = if st.devices.is_empty() {
-            "нет".to_string()
-        } else {
-            format!("{} устр.", st.devices.len())
+        let toggle = D2D_RECT_F {
+            left: ref_btn.left - px(88.0, dpi), top: btn_top_hdr,
+            right: ref_btn.left - px(4.0, dpi), bottom: btn_top_hdr + btn_sz,
         };
+        let hovered = st.hover_idx == Some(st.zones.len());
+        st.zones.push(HitZone { rect: toggle, target: HitTarget::History });
+        if hovered { surf.fill_rounded_rect(toggle, px(7.0, dpi), BG_HOVER); }
+        if let Some(ref fmt) = fmt_btn {
+            surf.draw_text(if st.history.is_some() { "Устройства" } else { "История" },
+                fmt, toggle, if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY });
+        }
+        let count_text = if let Some(rows) = &st.history { rows.len().to_string() }
+            else { format!("{} устр.", st.devices.len()) };
         if let Some(ref fc) = fmt_count {
             surf.draw_text_tabular(
                 &st.d2d,
                 &count_text,
                 fc,
                 D2D_RECT_F {
-                    left: pad_x + px(128.0, dpi),
+                    left: pad_x + px(115.0, dpi),
                     top: pad_y,
-                    right: ref_btn.left - px(8.0, dpi),
+                    right: toggle.left - px(2.0, dpi),
                     bottom: pad_y + header_h,
                 },
                 TEXT_MUTED,
@@ -553,7 +596,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
         let footer_div_y = (h as f32 - pad_y - footer_btn_h - px(7.0, dpi)).round();
         let body_bottom = (footer_div_y - px(7.0, dpi)).max(body_top + 1.0);
         let body_h = body_bottom - body_top;
-        let content_h = calc_content_height(&st.devices, dpi);
+        let content_h = content_height(st);
         let max_scroll = (content_h - body_h).max(0.0);
         st.max_scroll_y = max_scroll;
         st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
@@ -568,7 +611,30 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
 
         let mut y = body_top - st.scroll_y;
 
-        if st.devices.is_empty() {
+        if let Some(rows) = &st.history {
+            if let (Some(name), Some(meta), Some(count)) = (&fmt_name, &fmt_meta, &fmt_count) {
+                let right = w as f32 - pad_x;
+                surf.draw_text(if rows.is_empty() { "Пока нет событий" } else { "* сохранено     + зарядка" },
+                    meta, D2D_RECT_F { left: pad_x, right, top: y, bottom: y + px(18.0, dpi) }, TEXT_MUTED);
+                y += px(22.0, dpi);
+                for row in rows {
+                    if y >= body_bottom { break; }
+                    let sep = right - px(94.0, dpi);
+                    if y + px(44.0, dpi) >= body_top {
+                        surf.draw_text(&row.name, name, D2D_RECT_F {
+                            left: pad_x, right: sep - px(6.0, dpi), top: y, bottom: y + px(20.0, dpi)
+                        }, TEXT_PRIMARY);
+                        surf.draw_text_tabular(&st.d2d, &row.time, count, D2D_RECT_F {
+                            left: sep, right, top: y, bottom: y + px(20.0, dpi)
+                        }, TEXT_MUTED);
+                        surf.draw_text_tabular(&st.d2d, &row.detail, meta, D2D_RECT_F {
+                            left: pad_x, right, top: y + px(20.0, dpi), bottom: y + px(38.0, dpi)
+                        }, TEXT_SECONDARY);
+                    }
+                    y += px(46.0, dpi);
+                }
+            }
+        } else if st.devices.is_empty() {
             if let Some(ref fnm) = fmt_name {
                 surf.draw_text(
                     "Устройства не найдены",
@@ -750,8 +816,8 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                     right: w as f32 - pad_x,
                     bottom: bar_top + bar_h,
                 };
-                surf.fill_rounded_rect(bar_rect, bar_h * 0.5, TRACK_BG);
                 if let Some(pct) = d.percent {
+                    surf.fill_rounded_rect(bar_rect, bar_h * 0.5, TRACK_BG);
                     let fill_w = (bar_rect.right - bar_rect.left) * (pct as f32 / 100.0);
                     if fill_w > 2.0 {
                         surf.fill_rounded_rect(
@@ -806,9 +872,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                         }
 
                         let (val_txt, val_col) = match part.percent {
-                            Some(p) if *is_case && part.last_seen_secs >= 60 => {
-                                (format!("{p}% · {}м", part.last_seen_secs / 60), TEXT_SECONDARY)
-                            }
+                            Some(_) if part.cached => (part.display_ru(), TEXT_SECONDARY),
                             Some(p) if part.charging => (format!("{p}%"), SUCCESS),
                             Some(p) if p <= st.config.low_battery_threshold => {
                                 (format!("{p}%"), RED)
@@ -816,7 +880,7 @@ fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
                             Some(p) if p <= 35 => (format!("{p}%"), AMBER),
                             Some(p) => (format!("{p}%"), TEXT_PRIMARY),
                             None => (
-                                if *is_case { "откройте" } else { "в кейсе" }.to_string(),
+                                if *is_case { "откройте" } else { "нет данных" }.to_string(),
                                 TEXT_MUTED,
                             ),
                         };
@@ -1103,6 +1167,7 @@ unsafe extern "system" fn wnd_proc(
                         .find(|z| contains(z.rect, x, y))
                         .map(|z| z.target.clone());
                     let action = target.map(|t| match t {
+                        HitTarget::History => FlyoutAction::History,
                         HitTarget::Refresh => FlyoutAction::Refresh,
                         HitTarget::ToggleEye(k) => FlyoutAction::ToggleHidden(k),
                         HitTarget::DisplayMode => FlyoutAction::ToggleDisplayMode,
@@ -1148,6 +1213,50 @@ mod tests {
             updated_age_secs: 0,
             airpods: None,
             hidden: false,
+        }
+    }
+
+    #[test]
+    fn native_hidden_flyout_switches_and_scrolls_history_at_two_scales() {
+        use super::*;
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let context = Rc::new(D2DContext::new().unwrap());
+        let flyout = FlyoutWindow::new(context, HWND::default(), 0, 96).unwrap();
+        let mut headphones = dummy_mouse(0);
+        headphones.name = "AirPods Pro (тест)".into();
+        headphones.kind = DeviceKind::Earbuds;
+        headphones.airpods = Some(Default::default());
+        headphones.percent = None;
+        assert!(format_device_meta(&headphones, false).contains("ждём"));
+        for dpi in [96, 144] {
+            let (width, height, _, _) = {
+                let mut st = flyout.state.borrow_mut();
+                st.dpi = dpi;
+                st.devices = vec![headphones.clone(), dummy_mouse(1)];
+                layout_for_height(content_height(&st), dpi)
+            };
+            unsafe {
+                SetWindowPos(flyout.hwnd, None, 0, 0, width, height, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+                let _ = SendMessageW(flyout.hwnd, WM_PAINT, None, None);
+            }
+            let rect = flyout.state.borrow().zones.iter().find(|z| z.target == HitTarget::History).unwrap().rect;
+            let point = LPARAM(((rect.top as isize + 3) << 16) | (rect.left as isize + 3));
+            unsafe { let _ = SendMessageW(flyout.hwnd, WM_LBUTTONUP, None, Some(point)); }
+            assert_eq!(flyout.take_actions(), [FlyoutAction::History]);
+            flyout.toggle_history();
+            flyout.state.borrow_mut().history = Some(vec![HistoryRow {
+                time: "21.12 12:30:00".into(), name: "Яндекс Станция Миди".into(),
+                detail: "Подключено · заряд недоступен".into()
+            }; 14]);
+            unsafe {
+                let _ = SendMessageW(flyout.hwnd, WM_PAINT, None, None);
+                let _ = SendMessageW(flyout.hwnd, WM_MOUSEWHEEL, Some(WPARAM(0xff88_0000)), None);
+            }
+            assert!(flyout.state.borrow().scroll_y > 0.0);
+            assert!(!flyout.is_visible());
+            flyout.toggle_history();
+            assert_eq!(flyout.state.borrow().scroll_y, 0.0);
+            assert!(flyout.state.borrow().history.is_none());
         }
     }
 

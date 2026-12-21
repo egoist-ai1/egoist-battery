@@ -54,13 +54,13 @@ pub enum BatteryTone {
 
 /// Возвращает цветовой тон устройства с учётом порога низкого заряда.
 pub fn tone_for_device(dev: &DeviceSnapshot, low_threshold: u8) -> BatteryTone {
+    if dev.battery_cached() { return BatteryTone::Muted; }
     if dev.charging {
         return BatteryTone::Charging;
     }
     match dev.percent {
         Some(p) if p <= low_threshold => BatteryTone::Low,
         Some(p) if p <= 35 => BatteryTone::Medium,
-        Some(_) if dev.asleep => BatteryTone::Muted,
         Some(_) => BatteryTone::Normal,
         None => BatteryTone::Muted,
     }

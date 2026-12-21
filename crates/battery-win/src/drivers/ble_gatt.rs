@@ -1,14 +1,9 @@
-//! Прямое чтение BLE GATT Battery Service (`0x180F` / `0x2A19`) с точностью до 1%.
-//!
-//! Опрашивает ТОЛЬКО уже подключённые к Windows устройства Bluetooth LE (не сканирует и не
-//! инициирует подключение). Проверяет присутствие через узкий интерфейс BLE, троттлит `Uncached`
-//! запросы до 60 с (или по `force_rescan`) и явно закрывает WinRT-сессии (`Close()`).
+//! Только подключённые LE-устройства. Даже неудачная попытка занимает минутный интервал.
 
-use crate::hid::{DevInfoSet, PollContext};
+use super::bluetooth::BluetoothInventory;
 use battery_core::model::{guess_kind_from_name, BatteryAccuracy, ConnectionKind, DeviceSnapshot};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-use windows::core::GUID;
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristicUuids, GattCommunicationStatus, GattDeviceService, GattServiceUuids,
 };
@@ -17,198 +12,234 @@ use windows::Devices::Bluetooth::{
 };
 use windows::Devices::Enumeration::DeviceInformation;
 use windows::Storage::Streams::DataReader;
-use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-    SP_DEVICE_INTERFACE_DATA,
-};
 
-const GUID_BLUETOOTHLE_DEVICE_INTERFACE: GUID =
-    GUID::from_u128(0x781AEE18_7733_4CE4_ADD0_91F41C67B592);
-const UNCACHED_INTERVAL: Duration = Duration::from_secs(60);
+const INTERVAL: Duration = Duration::from_secs(60);
 
-/// Кэш интервалов `Uncached`-чтения BLE GATT, чтобы не будить BLE-периферию каждые 15 секунд.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct BleGattCache {
-    entries: HashMap<String, (u8, Instant)>,
+    entries: HashMap<String, (Instant, Option<DeviceSnapshot>)>,
+    next_start: u32,
 }
 
 impl BleGattCache {
-    pub fn invalidate(&mut self) {
-        self.entries.clear();
+    // Даже при полном расходе бюджета следующий цикл начинается с другого устройства.
+    fn order(&mut self, count: u32) -> impl Iterator<Item = u32> {
+        let start = self.next_start % count.max(1);
+        self.next_start = start + 1;
+        (start..count).chain(0..start)
+    }
+
+    fn begin_cycle(&mut self, now: Instant, manual: bool) {
+        let limit = if manual {
+            Duration::from_secs(10)
+        } else {
+            INTERVAL
+        };
+        self.entries
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < limit);
+    }
+
+    fn can_poll(&self, id: &str, deadline: Instant) -> bool {
+        Instant::now() < deadline || self.entries.contains_key(id)
+    }
+
+    fn retain_connected(&mut self, connected: &HashSet<String>) {
+        self.entries.retain(|id, _| connected.contains(id));
+    }
+
+    fn attempt(
+        &mut self,
+        id: String,
+        now: Instant,
+        read: impl FnOnce() -> Option<DeviceSnapshot>,
+    ) -> Option<DeviceSnapshot> {
+        if let Some((at, cached)) = self.entries.get(&id) {
+            let elapsed = now.saturating_duration_since(*at);
+            if elapsed < INTERVAL {
+                let mut result = cached.clone()?;
+                if result.percent.is_some() {
+                    result.updated_age_secs = elapsed.as_secs();
+                }
+                return Some(result);
+            }
+        }
+        let result = read();
+        self.entries.insert(id, (now, result.clone()));
+        result
     }
 }
 
-fn has_present_bthle_node() -> bool {
-    let Ok(di) = (unsafe {
-        SetupDiGetClassDevsW(
-            Some(&GUID_BLUETOOTHLE_DEVICE_INTERFACE),
-            None,
-            None,
-            DIGCF_DEVICEINTERFACE | DIGCF_PRESENT,
-        )
-    }) else {
-        return false;
-    };
-    let _guard = DevInfoSet(di);
-    let mut ifd = SP_DEVICE_INTERFACE_DATA {
-        cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
-        ..Default::default()
-    };
-    unsafe { SetupDiEnumDeviceInterfaces(di, None, &GUID_BLUETOOTHLE_DEVICE_INTERFACE, 0, &mut ifd) }
-        .is_ok()
+// Windows иногда ждёт недоступный GATT несколько секунд на каждую службу.
+// Ограничиваем всю цепочку одного устройства и отменяем незавершённую операцию.
+macro_rules! wait_until {
+    ($op:expr, $deadline:expr) => {{
+        let remaining = $deadline.checked_duration_since(Instant::now())?;
+        let op = $op.ok()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        op.when(move |r| {
+            let _ = tx.send(r);
+        })
+        .ok()?;
+        match rx.recv_timeout(remaining) {
+            Ok(result) => result.ok()?,
+            Err(_) => {
+                let _ = op.Cancel();
+                return None;
+            }
+        }
+    }};
 }
 
-/// Читает точный 1%-уровень заряда через GATT Battery Service (`0x180F` -> `0x2A19`) у подключённых BLE-устройств.
 pub fn poll_ble_gatt(
-    ctx: &mut PollContext,
-    exclude_names: &[String],
-    exclude_macs: &[u64],
+    bt: &mut BluetoothInventory,
     cache: &mut BleGattCache,
-    force_rescan: bool,
-) {
-    if !has_present_bthle_node() {
-        return;
-    }
-
-    let Ok(selector) =
-        BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected)
-    else {
-        return;
-    };
-    let Ok(find_op) = DeviceInformation::FindAllAsyncAqsFilter(&selector) else {
-        return;
-    };
-    let Ok(infos) = find_op.join() else {
-        return;
-    };
-
-    let Ok(svc_uuid) = GattServiceUuids::Battery() else {
-        return;
-    };
-    let Ok(chr_uuid) = GattCharacteristicUuids::BatteryLevel() else {
-        return;
-    };
-
+    manual: bool,
+) -> Option<()> {
     let now = Instant::now();
-    let count = infos.Size().unwrap_or(0);
-    for i in 0..count {
-        let Ok(info) = infos.GetAt(i) else { continue };
-        let Ok(id) = info.Id() else { continue };
-        let name = info
-            .Name()
-            .map(|n| n.to_string_lossy().trim().to_string())
-            .unwrap_or_else(|_| "Bluetooth LE".to_string());
-
-        if exclude_names.iter().any(|ex| ex.eq_ignore_ascii_case(&name))
-            || ctx.contains_name(&name)
+    cache.begin_cycle(now, manual);
+    let budget = now + Duration::from_secs(3);
+    let selector = BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(
+        BluetoothConnectionStatus::Connected,
+    )
+    .ok()?;
+    let infos = wait_until!(
+        DeviceInformation::FindAllAsyncAqsFilter(&selector),
+        now + Duration::from_millis(900)
+    );
+    let mut connected_ids = HashSet::new();
+    for i in cache.order(infos.Size().ok()?) {
+        let Ok(info) = infos.GetAt(i) else {
+            continue;
+        };
+        let Ok(id) = info.Id() else {
+            continue;
+        };
+        let name = info.Name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let id_text = id.to_string_lossy();
+        connected_ids.insert(id_text.clone());
+        let addr = address_from_id(&id_text);
+        if bt
+            .paired
+            .iter()
+            .any(|d| Some(d.address) == addr || d.display_name.eq_ignore_ascii_case(&name))
         {
             continue;
         }
-
-        let Ok(dev_op) = BluetoothLEDevice::FromIdAsync(&id) else {
-            continue;
-        };
-        let Ok(dev) = dev_op.join() else {
-            continue;
-        };
-
-        let addr = dev.BluetoothAddress().unwrap_or(0);
-        if addr != 0 && exclude_macs.contains(&addr) {
-            let _ = dev.Close();
-            continue;
-        }
-
-        let key = format!("ble:{addr:012X}");
-        let due_uncached = force_rescan
-            || cache
-                .entries
-                .get(&key)
-                .is_none_or(|(_, at)| now.saturating_duration_since(*at) >= UNCACHED_INTERVAL);
-
-        let pct = if due_uncached {
-            let res = read_battery_level(&dev, svc_uuid, chr_uuid, BluetoothCacheMode::Uncached);
-            if let Some(p) = res {
-                cache.entries.insert(key.clone(), (p, now));
-            }
-            res
+        let fallback = || connected_le(&name, addr, &id_text, None);
+        let reading = if cache.can_poll(&id_text, budget) {
+            cache.attempt(id_text.clone(), Instant::now(), || {
+                let deadline = budget.min(Instant::now() + Duration::from_millis(1500));
+                let dev = wait_until!(BluetoothLEDevice::FromIdAsync(&id), deadline);
+                let address = dev.BluetoothAddress().ok().filter(|a| *a != 0).or(addr);
+                let connected =
+                    dev.ConnectionStatus().ok() == Some(BluetoothConnectionStatus::Connected);
+                let eligible = !bt.paired.iter().any(|d| Some(d.address) == address);
+                let level = (connected && eligible)
+                    .then(|| read_battery_level(&dev, deadline))
+                    .flatten();
+                let _ = dev.Close();
+                Some(connected_le(&name, address, &id_text, level))
+            })
         } else {
-            read_battery_level(&dev, svc_uuid, chr_uuid, BluetoothCacheMode::Cached)
-                .or_else(|| cache.entries.get(&key).map(|(p, _)| *p))
+            None
         };
+        merge_connected(bt, reading.unwrap_or_else(fallback));
+    }
+    cache.retain_connected(&connected_ids);
+    Some(())
+}
 
-        let _ = dev.Close();
+fn address_from_id(id: &str) -> Option<u64> {
+    // Стандартный AEP BluetoothLE#BluetoothLE<локальный адрес>-<адрес устройства>.
+    let suffix = id.rsplit_once('-')?.1;
+    let hex = suffix.replace(':', "");
+    if hex.len() != 12 {
+        return None;
+    }
+    u64::from_str_radix(&hex, 16).ok()
+}
 
-        if let Some(pct) = pct {
-            let kind = guess_kind_from_name(&name);
-            ctx.push_unclaimed(DeviceSnapshot {
-                key,
-                name,
-                kind,
-                connection: ConnectionKind::BluetoothLe,
-                percent: Some(pct),
-                level_text: None,
-                accuracy: BatteryAccuracy::Exact,
-                charging: false,
-                asleep: false,
-                connected: true,
-                millivolts: None,
-                updated_age_secs: 0,
-                airpods: None,
-                hidden: false,
-            });
-        }
+fn connected_le(name: &str, address: Option<u64>, id: &str, percent: Option<u8>) -> DeviceSnapshot {
+    let key = address
+        .map(|addr| format!("ble:{addr:012X}"))
+        .unwrap_or_else(|| format!("ble:{id}"));
+    DeviceSnapshot {
+        key,
+        kind: guess_kind_from_name(name),
+        name: if name.is_empty() {
+            "Bluetooth LE".into()
+        } else {
+            name.into()
+        },
+        connection: ConnectionKind::BluetoothLe,
+        percent,
+        level_text: None,
+        accuracy: BatteryAccuracy::Exact,
+        charging: false,
+        asleep: false,
+        connected: true,
+        millivolts: None,
+        updated_age_secs: 0,
+        airpods: None,
+        hidden: false,
     }
 }
 
-fn read_battery_level(
-    dev: &BluetoothLEDevice,
-    svc_uuid: windows::core::GUID,
-    chr_uuid: windows::core::GUID,
-    mode: BluetoothCacheMode,
-) -> Option<u8> {
-    let svc_res = dev
-        .GetGattServicesForUuidWithCacheModeAsync(svc_uuid, mode)
-        .ok()?
-        .join()
-        .ok()?;
+fn merge_connected(bt: &mut BluetoothInventory, mut snapshot: DeviceSnapshot) {
+    if let Some(address) = snapshot
+        .key
+        .strip_prefix("ble:")
+        .and_then(|s| u64::from_str_radix(s, 16).ok())
+    {
+        if bt.paired.iter().any(|d| d.address == address) {
+            return;
+        }
+        if let Some(key) = bt.le_keys.get(&address) {
+            snapshot.key.clone_from(key);
+        }
+    }
+    if let Some(node) = bt.others.iter_mut().find(|d| d.key == snapshot.key) {
+        if snapshot.percent.is_some() && (node.percent.is_none() || snapshot.updated_age_secs == 0)
+        {
+            node.percent = snapshot.percent;
+            node.connection = snapshot.connection;
+            node.accuracy = snapshot.accuracy;
+            node.updated_age_secs = snapshot.updated_age_secs;
+        }
+    } else {
+        bt.others.push(snapshot);
+    }
+}
+
+fn read_battery_level(dev: &BluetoothLEDevice, deadline: Instant) -> Option<u8> {
+    let uuid = GattServiceUuids::Battery().ok()?;
+    let svc_res = wait_until!(
+        dev.GetGattServicesForUuidWithCacheModeAsync(uuid, BluetoothCacheMode::Cached),
+        deadline
+    );
     if svc_res.Status().ok()? != GattCommunicationStatus::Success {
         return None;
     }
-    let services = svc_res.Services().ok()?;
-    if services.Size().ok()? == 0 {
-        return None;
-    }
-    let svc: GattDeviceService = services.GetAt(0).ok()?;
-
-    let val = read_characteristic_byte(&svc, chr_uuid, mode);
+    let svc = svc_res.Services().ok()?.GetAt(0).ok()?;
+    let val = read_characteristic_byte(&svc, deadline);
     let _ = svc.Close();
     val
 }
 
-fn read_characteristic_byte(
-    svc: &GattDeviceService,
-    chr_uuid: windows::core::GUID,
-    mode: BluetoothCacheMode,
-) -> Option<u8> {
-    let chr_res = svc
-        .GetCharacteristicsForUuidWithCacheModeAsync(chr_uuid, mode)
-        .ok()?
-        .join()
-        .ok()?;
+fn read_characteristic_byte(svc: &GattDeviceService, deadline: Instant) -> Option<u8> {
+    let uuid = GattCharacteristicUuids::BatteryLevel().ok()?;
+    let chr_res = wait_until!(
+        svc.GetCharacteristicsForUuidWithCacheModeAsync(uuid, BluetoothCacheMode::Cached),
+        deadline
+    );
     if chr_res.Status().ok()? != GattCommunicationStatus::Success {
         return None;
     }
-    let chars = chr_res.Characteristics().ok()?;
-    if chars.Size().ok()? == 0 {
-        return None;
-    }
-    let ch = chars.GetAt(0).ok()?;
-
-    let val_res = ch
-        .ReadValueWithCacheModeAsync(mode)
-        .ok()?
-        .join()
-        .ok()?;
+    let ch = chr_res.Characteristics().ok()?.GetAt(0).ok()?;
+    let val_res = wait_until!(
+        ch.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached),
+        deadline
+    );
     if val_res.Status().ok()? != GattCommunicationStatus::Success {
         return None;
     }
@@ -219,4 +250,75 @@ fn read_characteristic_byte(
     let reader = DataReader::FromBuffer(&buf).ok()?;
     let pct = reader.ReadByte().ok()?;
     (pct <= 100).then_some(pct)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winrt_only_device_survives_without_battery_and_merges_by_address() {
+        let addr = address_from_id("BluetoothLE#BluetoothLE00:11:22:33:44:55-01:02:03:04:05:06");
+        assert_eq!(addr, Some(0x010203040506));
+        let mut bt = BluetoothInventory::default();
+        merge_connected(&mut bt, connected_le("Устройство", addr, "x", None));
+        assert_eq!(bt.others.len(), 1);
+        assert_eq!(bt.others[0].percent, None);
+        bt.others[0].key = "bt:container".into();
+        bt.le_keys.insert(addr.unwrap(), "bt:container".into());
+        merge_connected(&mut bt, connected_le("Устройство", addr, "x", Some(57)));
+        merge_connected(&mut bt, connected_le("Устройство", addr, "x", None));
+        assert_eq!(bt.others.len(), 1);
+        assert_eq!(bt.others[0].percent, Some(57));
+    }
+
+    #[test]
+    fn first_slow_device_cannot_starve_the_rest() {
+        let mut cache = BleGattCache::default();
+        assert_eq!(cache.order(0).next(), None);
+        let first: HashSet<_> = (0..3).map(|_| cache.order(3).next().unwrap()).collect();
+        assert_eq!(first, HashSet::from([0, 1, 2]));
+    }
+
+    #[test]
+    fn reconnect_drops_a_previous_failure_and_marks_reused_readings() {
+        let mut cache = BleGattCache::default();
+        let t = Instant::now();
+        cache.attempt("pad".into(), t, || None);
+        cache.retain_connected(&HashSet::new());
+        let fresh = cache.attempt("pad".into(), t + Duration::from_secs(2), || {
+            Some(connected_le("Геймпад", Some(1), "pad", Some(64)))
+        });
+        assert_eq!(fresh.unwrap().percent, Some(64));
+        let reused = cache
+            .attempt("pad".into(), t + Duration::from_secs(13), || {
+                panic!("лишний запрос")
+            })
+            .unwrap();
+        assert!(reused.battery_cached());
+        assert_eq!(reused.updated_age_secs, 11);
+        cache.retain_connected(&HashSet::new());
+        assert!(cache
+            .attempt("pad".into(), t + Duration::from_secs(14), || None)
+            .is_none());
+    }
+
+    #[test]
+    fn service_failure_and_hotplug_do_not_flood_gatt() {
+        let mut cache = BleGattCache::default();
+        let t = Instant::now();
+        let mut hits = 0;
+        for seconds in [0, 0, 1, 2, 4, 30, 59, 60] {
+            cache.attempt("pad".into(), t + Duration::from_secs(seconds), || {
+                hits += 1;
+                None
+            });
+        }
+        assert_eq!(hits, 2);
+        cache.attempt("second".into(), t, || {
+            hits += 1;
+            None
+        });
+        assert_eq!(hits, 3);
+    }
 }

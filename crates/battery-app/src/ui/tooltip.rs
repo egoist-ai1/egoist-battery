@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible, LoadCursorW,
     RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HWND_TOPMOST,
     IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT,
     WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -29,6 +29,7 @@ struct TooltipState {
     devices: Vec<DeviceSnapshot>,
     low_threshold: u8,
     dpi: u32,
+    anchor: Option<RectI>,
     acrylic: bool,
 }
 
@@ -59,6 +60,7 @@ impl TooltipWindow {
             devices: Vec::new(),
             low_threshold: 15,
             dpi: dpi.max(96),
+            anchor: None,
             acrylic: false,
         }));
 
@@ -91,6 +93,7 @@ impl TooltipWindow {
                 st.devices = devices.to_vec();
             }
             st.low_threshold = low_threshold;
+            st.anchor = Some(anchor);
             st.dpi = dpi.max(96);
             calc_size(&st)
         };
@@ -121,6 +124,18 @@ impl TooltipWindow {
         }
     }
 
+    pub fn update_if_visible(&self, devices: &[DeviceSnapshot], threshold: u8) {
+        if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            let (anchor, dpi) = {
+                let st = self.state.borrow();
+                (st.anchor, st.dpi)
+            };
+            if let Some(anchor) = anchor {
+                self.show(anchor, devices, threshold, dpi);
+            }
+        }
+    }
+
     pub fn hide(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -142,7 +157,7 @@ fn px(v: f32, dpi: u32) -> f32 {
 
 fn calc_size(st: &TooltipState) -> (i32, i32) {
     let dpi = st.dpi;
-    let w = px(276.0, dpi);
+    let w = px(if st.devices.iter().any(|d| d.airpods.is_some()) { 320.0 } else { 276.0 }, dpi);
     if st.devices.is_empty() {
         return (px(226.0, dpi).round() as i32, px(46.0, dpi).round() as i32);
     }
@@ -155,43 +170,16 @@ fn calc_size(st: &TooltipState) -> (i32, i32) {
 
 fn format_tooltip_subtitle(d: &DeviceSnapshot) -> String {
     if let Some(ref ap) = d.airpods {
-        let fmt_bud = |label: &str, p: Option<u8>, ch: bool| -> Option<String> {
-            p.map(|v| {
-                if ch {
-                    format!("{label} {v}% (заряд)")
-                } else {
-                    format!("{label} {v}%")
-                }
-            })
-        };
-        let mut parts = Vec::new();
-        match (
-            fmt_bud("Левый", ap.left.percent, ap.left.charging),
-            fmt_bud("Правый", ap.right.percent, ap.right.charging),
-        ) {
-            (Some(l), Some(r)) => {
-                parts.push(l.replacen("Левый", "Л", 1));
-                parts.push(r.replacen("Правый", "П", 1));
-            }
-            (Some(l), None) => parts.push(l),
-            (None, Some(r)) => parts.push(r),
-            (None, None) => parts.push("В кейсе".to_string()),
+
+        if [&ap.left, &ap.right, &ap.case].iter().all(|p| p.percent.is_none()) {
+            return if ap.hfp_fallback { "Общий заряд Windows · HFP".into() }
+                else { "Подключено · ждём данные о заряде".into() };
         }
-        if let Some(cp) = ap.case.percent {
-            let mut cs = if ap.case.charging {
-                format!("Кейс {cp}% (заряд)")
-            } else {
-                format!("Кейс {cp}%")
-            };
-            if ap.case.last_seen_secs >= 60 {
-                cs.push_str(&format!(" ({}м)", ap.case.last_seen_secs / 60));
-            }
-            parts.push(cs);
-        }
-        parts.push("шаг 10%".to_string());
-        return parts.join(" · ");
+        let via = if ap.hfp_fallback { " · HFP" } else { "" };
+        return format!("Л {}   П {}   Кейс {}{via}", ap.left.display_ru(), ap.right.display_ru(), ap.case.display_ru());
     }
 
+    if d.percent.is_none() && d.level_text.is_none() { return "Подключено · заряд недоступен".into(); }
     let mut parts = vec![d.connection.label_ru().to_string()];
     if let Some(badge) = d.accuracy.badge_ru() {
         parts.push(badge.to_string());
@@ -199,7 +187,9 @@ fn format_tooltip_subtitle(d: &DeviceSnapshot) -> String {
     if let Some(mv) = d.millivolts {
         parts.push(format!("{mv} мВ"));
     }
-    if d.updated_age_secs >= 20 || d.asleep {
+    if d.battery_cached() && d.updated_age_secs < 20 && !d.asleep {
+        parts.push(format!("{} с назад", d.updated_age_secs));
+    } else if d.updated_age_secs >= 20 || d.asleep {
         parts.push(format_age_ru(d.updated_age_secs, d.asleep));
     }
     parts.join(" · ")
@@ -400,9 +390,9 @@ mod tests {
             millivolts: None,
             updated_age_secs: 0,
             airpods: Some(AirPodsDetails {
-                left: AirPodsPart { percent: Some(80), charging: false, last_seen_secs: 0 },
-                right: AirPodsPart { percent: Some(30), charging: true, last_seen_secs: 0 },
-                case: AirPodsPart { percent: Some(70), charging: false, last_seen_secs: 120 },
+                left: AirPodsPart { percent: Some(80), charging: false, last_seen_secs: 0, cached: false },
+                right: AirPodsPart { percent: Some(30), charging: true, last_seen_secs: 0, cached: false },
+                case: AirPodsPart { percent: Some(70), charging: false, last_seen_secs: 120, cached: true },
                 model_name: "AirPods Pro (2 USB-C)".to_string(),
                 rssi: -52,
                 hfp_fallback: false,
@@ -410,6 +400,12 @@ mod tests {
             hidden: false,
         };
         let s = format_tooltip_subtitle(&snap);
-        assert_eq!(s, "Л 80% · П 30% (заряд) · Кейс 70% (2м) · шаг 10%");
+        assert_eq!(s, "Л 80%   П 30%+   Кейс 70% · 2м");
+        let mut fallback = snap;
+        let ap = fallback.airpods.as_mut().unwrap();
+        ap.left = Default::default();
+        ap.right = Default::default();
+        ap.hfp_fallback = true;
+        assert_eq!(format_tooltip_subtitle(&fallback), "Л —   П —   Кейс 70% · 2м · HFP");
     }
 }

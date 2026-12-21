@@ -56,17 +56,16 @@ const WM_WIDGET_HOVER: u32 = WM_APP + 4;
 const WM_WIDGET_LEAVE: u32 = WM_APP + 5;
 const WM_FLYOUT_ACTION: u32 = WM_APP + 6;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 7;
+const WM_BLUETOOTH_CHANGE: u32 = WM_APP + 8;
 
 const TIMER_REPOSITION_ID: usize = 1;
 const TIMER_DEBOUNCE_REFRESH_ID: usize = 2;
 const TIMER_FOLLOWUP_1_ID: usize = 4;
-const TIMER_FOLLOWUP_2_ID: usize = 5;
 
 fn schedule_hotplug_wave(hwnd: HWND) {
     unsafe {
         SetTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID, 350, None);
-        SetTimer(Some(hwnd), TIMER_FOLLOWUP_1_ID, 1800, None);
-        SetTimer(Some(hwnd), TIMER_FOLLOWUP_2_ID, 4200, None);
+        SetTimer(Some(hwnd), TIMER_FOLLOWUP_1_ID, 2200, None);
     }
 }
 
@@ -142,6 +141,7 @@ fn run_cli(arg: &str) -> i32 {
             write_cli_line("Использование:");
             write_cli_line("  EgoistBattery.exe           Запуск в панели задач / трее");
             write_cli_line("  EgoistBattery.exe --list    Показать обнаруженные устройства и заряд");
+            write_cli_line("  EgoistBattery.exe --history Последние изменения заряда и подключения");
             write_cli_line("  EgoistBattery.exe --dump    Вывести все HID-коллекции для отладки");
             write_cli_line("  EgoistBattery.exe --quit    Завершить запущенный экземпляр");
             write_cli_line("  EgoistBattery.exe --version Показать версию");
@@ -173,14 +173,28 @@ fn run_cli(arg: &str) -> i32 {
             write_cli_line(dump_hid_collections().trim_end());
             0
         }
+        "--history" => {
+            let rows = battery_win::history::recent_history();
+            if rows.is_empty() {
+                write_cli_line("Пока нет событий.");
+            } else {
+                for row in rows {
+                    write_cli_line(&format!("{}  {}  {}", row.time, row.name, row.detail));
+                }
+                write_cli_line("* сохранено, + зарядка");
+            }
+            0
+        }
         "--list" => {
-            let devices = poll_once_with_airpods(2200);
+            let devices = poll_once_with_airpods(5000);
             if devices.is_empty() {
                 write_cli_line("Беспроводные устройства не обнаружены.");
             } else {
                 for d in devices {
                     let mut extra = Vec::new();
-                    if let Some(badge) = d.accuracy.badge_ru() {
+                    if d.percent.is_none() && d.level_text.is_none() {
+                        extra.push("подключено, нет данных о заряде".into());
+                    } else if let Some(badge) = d.accuracy.badge_ru() {
                         extra.push(badge.to_string());
                     }
                     if d.charging {
@@ -193,16 +207,10 @@ fn run_cli(arg: &str) -> i32 {
                         extra.push(format_age_ru(d.updated_age_secs, d.asleep));
                     }
                     if let Some(ref ap) = d.airpods {
-                        let f = |p: Option<u8>, ch: bool| match p {
-                            Some(v) if ch => format!("{v}%⚡"),
-                            Some(v) => format!("{v}%"),
-                            None => "—".to_string(),
-                        };
+                        if ap.hfp_fallback { extra.push("общий заряд HFP".into()); }
                         extra.push(format!(
-                            "Л: {} П: {} Кейс: {}",
-                            f(ap.left.percent, ap.left.charging),
-                            f(ap.right.percent, ap.right.charging),
-                            f(ap.case.percent, ap.case.charging)
+                            "Л {} П {} Кейс {}",
+                            ap.left.display_ru(), ap.right.display_ru(), ap.case.display_ru()
                         ));
                     }
                     let tail = if extra.is_empty() {
@@ -246,7 +254,6 @@ struct AppState {
     dev_notify: Option<HDEVNOTIFY>,
     app_icon: Option<HICON>,
     light_theme: bool,
-    last_log_sig: String,
     last_tray_toggle: Option<Instant>,
     reposition_timer_on: bool,
 }
@@ -277,29 +284,6 @@ impl AppState {
         merged.extend(self.airpods_devices.iter().cloned());
         merged.extend(self.other_devices.iter().cloned());
         merged.sort_by(|a, b| a.name.cmp(&b.name));
-
-        let sig: Vec<String> = merged
-            .iter()
-            .map(|d| {
-                if let Some(ref ap) = d.airpods {
-                    format!(
-                        "{}={}(L:{:?},R:{:?},C:{:?})",
-                        d.name,
-                        d.short_percent_text(),
-                        ap.left.percent,
-                        ap.right.percent,
-                        ap.case.percent
-                    )
-                } else {
-                    format!("{}={}", d.name, d.short_percent_text())
-                }
-            })
-            .collect();
-        let joined = sig.join(", ");
-        if joined != self.last_log_sig {
-            self.last_log_sig = joined.clone();
-            log_line(&format!("Устройства ({}): {joined}", merged.len()));
-        }
 
         self.devices = merged;
     }
@@ -338,6 +322,9 @@ impl AppState {
             .check_low_battery_alerts(&self.devices, self.config.low_battery_threshold);
         self.update_reposition_timer();
 
+        if let Some(tip) = &self.tooltip {
+            tip.update_if_visible(&self.devices, self.config.low_battery_threshold);
+        }
         if let Some(ref flyout) = self.flyout {
             if flyout.is_visible() {
                 flyout.update_data(&self.devices, &self.config, autostart::is_enabled());
@@ -393,7 +380,7 @@ impl AppState {
         }
 
         if let Some(ref svc) = self.service {
-            svc.request_refresh(true);
+            svc.request_refresh(false);
         }
 
         let anchor = self.anchor_rect(from_tray);
@@ -442,6 +429,11 @@ impl AppState {
         let mut save_needed = false;
         for act in actions {
             match act {
+                FlyoutAction::History => {
+                    if let Some(ref flyout) = self.flyout {
+                        flyout.toggle_history();
+                    }
+                }
                 FlyoutAction::Refresh => {
                     if let Some(ref svc) = self.service {
                         svc.request_refresh(true);
@@ -585,7 +577,6 @@ fn main() {
         dev_notify: None,
         app_icon,
         light_theme,
-        last_log_sig: String::new(),
         last_tray_toggle: None,
         reposition_timer_on: false,
     }));
@@ -652,6 +643,10 @@ fn main() {
 
         st.service = Some(BatteryService::start(
             poll_secs,
+            Arc::new(move || {
+                let target = HWND(hwnd_raw as *mut c_void);
+                let _ = unsafe { PostMessageW(Some(target), WM_BLUETOOTH_CHANGE, WPARAM(0), LPARAM(0)) };
+            }),
             Arc::new(move |ap| {
                 if let Ok(mut guard) = ap_cb.lock() {
                     *guard = Some(ap);
@@ -687,7 +682,6 @@ fn main() {
         let _ = KillTimer(Some(hwnd), TIMER_REPOSITION_ID);
         let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE_REFRESH_ID);
         let _ = KillTimer(Some(hwnd), TIMER_FOLLOWUP_1_ID);
-        let _ = KillTimer(Some(hwnd), TIMER_FOLLOWUP_2_ID);
         drop(Box::from_raw(state_ptr));
         CoUninitialize();
     }
@@ -812,13 +806,17 @@ unsafe extern "system" fn host_wnd_proc(
                 }
             } else if matches!(
                 wp.0,
-                TIMER_DEBOUNCE_REFRESH_ID | TIMER_FOLLOWUP_1_ID | TIMER_FOLLOWUP_2_ID
+                TIMER_DEBOUNCE_REFRESH_ID | TIMER_FOLLOWUP_1_ID
             ) {
                 let _ = KillTimer(Some(hwnd), wp.0);
                 if let Some(ref svc) = st.service {
-                    svc.request_refresh(true);
+                    svc.request_refresh(false);
                 }
             }
+            LRESULT(0)
+        }
+        WM_BLUETOOTH_CHANGE => {
+            schedule_hotplug_wave(hwnd);
             LRESULT(0)
         }
         WM_DEVICECHANGE => {
@@ -833,7 +831,6 @@ unsafe extern "system" fn host_wnd_proc(
             if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
                 if let Some(ref svc) = cell.borrow().service {
                     svc.restart_ble();
-                    svc.request_refresh(true);
                 }
                 schedule_hotplug_wave(hwnd);
             }

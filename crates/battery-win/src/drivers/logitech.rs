@@ -174,6 +174,7 @@ pub fn poll_logitech(ctx: &mut PollContext, cache: &mut LogitechCache) {
             vec![1, 2, 3, 4, 5, 6]
         };
 
+        let cold_start = indices.first() == Some(&1) && !cache.devices.contains_key(&(pid, 1));
         let mut any = false;
         for idx in indices {
             let meta = cache.devices.entry((pid, idx)).or_default();
@@ -193,6 +194,14 @@ pub fn poll_logitech(ctx: &mut PollContext, cache: &mut LogitechCache) {
                 any = true;
             }
         }
+        // После простоя первый GET может только разбудить мышь. Повторяем один раз при запуске.
+        if cold_start && !any {
+            let meta = cache.devices.entry((pid, 1)).or_default();
+            if let Some(snap) = poll_single_slot(&transport, pid, 1, &product, is_headset_page, meta) {
+                ctx.push_unclaimed(snap);
+                any = true;
+            }
+        }
         if any {
             ctx.claim(vid, pid);
         }
@@ -208,7 +217,7 @@ fn poll_single_slot(
     meta: &mut CachedDeviceMeta,
 ) -> Option<DeviceSnapshot> {
     let unknown = meta.name.is_none() && meta.features.is_empty() && meta.is_hidpp10.is_none();
-    let ping_timeout_ms = if unknown { 75 } else { 300 };
+    let ping_timeout_ms = if unknown && (2..=6).contains(&idx) { 75 } else { 300 };
     let ping = h.request(
         idx,
         0x00,
